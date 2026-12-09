@@ -1,12 +1,17 @@
-# MEL007 Open Firmware
+# Anycubic i3 Mega TFT: open firmware (reverse engineered)
 
-Open-source replacement firmware for the **original touchscreen of the
-Anycubic i3 Mega** (the older TFT with the board marked **MEL007**, built
-around a **Nuvoton NUC120LC1BN**). It turns the display into a small
-480×320 USB touchscreen, for example for **KlipperScreen** on a Raspberry
-Pi.
+Open-source replacement firmware for the **original Anycubic i3 Mega TFT
+touchscreen** (the older 3.5" display with the board marked **MEL007**,
+built around a **Nuvoton NUC120LC1BN** microcontroller). The display was
+reverse engineered (pinout, panel bus, touch, USB) and turned into a small
+480×320 USB touchscreen, for example to run **KlipperScreen** on a
+Raspberry Pi with Klipper.
 
-![The MEL007 display running the open firmware 0.3.2](docs/images/start_screen.jpg)
+Keywords: Anycubic i3 Mega touchscreen, TFT display, custom firmware,
+reverse engineering, jailbreak, NUC120, Nuvoton, MEL007, Klipper,
+KlipperScreen, USB display.
+
+![The Anycubic i3 Mega TFT (MEL007) running the open firmware 0.3.2](docs/images/start_screen.jpg)
 
 > [!WARNING]
 > On the boards examined so far the NUC120 is **read-protected**. The only
@@ -114,7 +119,14 @@ The full guide with all commands is in [docs/jailbreak.md](docs/jailbreak.md).
 This is an independent community project. It is not affiliated with,
 endorsed by or supported by Anycubic or Nuvoton. "Anycubic" and "i3 Mega"
 are trademarks of their owners and are used here only to describe the
-hardware. You modify your hardware at your own risk: erasing the chip
+hardware.
+
+This repository contains no Anycubic or Nuvoton code, firmware, images or
+fonts. The stock firmware was never read out or decompiled (the chip was
+read-protected and was erased); everything here was written from the
+public NUC100/NUC120 datasheet and from measurements on the board.
+
+You modify your hardware at your own risk: erasing the chip
 destroys the original firmware for good, and a wiring mistake (5 V on J4
 hole 1) can damage your SWD adapter.
 
