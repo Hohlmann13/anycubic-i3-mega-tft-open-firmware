@@ -1,0 +1,10 @@
+# build output (publish images as release assets instead)
+firmware/build/
+# logs and chip backups written by the tools; backups of stock firmware
+# must never be committed
+logs/*
+!logs/README.md
+backups/
+# Python
+__pycache__/
+*.pyc

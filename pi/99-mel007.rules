@@ -1,0 +1,3 @@
+# MEL007 display with its own firmware on USB (J5): /dev/mel007.
+# ID_MM_DEVICE_IGNORE keeps ModemManager from sending AT commands to it.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", ATTRS{product}=="MEL007", SYMLINK+="mel007", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"

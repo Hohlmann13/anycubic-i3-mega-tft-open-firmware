@@ -1,0 +1,366 @@
+# Offline tests for pi/mel007_screen.py and tools/mel007_host.py against the
+# simulated display (tools/mel007_sim.py). No hardware, no X server.
+#
+#   python -m unittest discover -s tests -v
+import os
+import struct
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, os.path.join(ROOT, "pi"))
+
+import mel007_host as mh        # noqa: E402
+import mel007_screen as ms      # noqa: E402
+from mel007_sim import Mel007Sim  # noqa: E402
+
+W, H = mh.WIDTH, mh.HEIGHT
+
+
+def rle_decode(data):
+    runs = np.frombuffer(data, ms.RUN)
+    return np.repeat(runs["c"], runs["n"].astype(np.int64) + 1)
+
+
+def device(**kw):
+    sim = Mel007Sim(**kw)
+    return sim, mh.Mel007(None, ser=sim)
+
+
+class RleTest(unittest.TestCase):
+    def test_round_trip(self):
+        rng = np.random.default_rng(0)
+        cases = [
+            np.zeros(0, np.uint16),
+            np.array([7], np.uint16),
+            np.full(256, 3, np.uint16),
+            np.full(257, 3, np.uint16),
+            np.full(1000, 0xFFFF, np.uint16),
+            rng.integers(0, 4, 5000).astype(np.uint16),
+            np.repeat(rng.integers(0, 65536, 50), rng.integers(1, 700, 50)).astype(np.uint16),
+        ]
+        for px in cases:
+            data = ms.rle_encode(px)
+            self.assertEqual(len(data) % 3, 0)
+            runs = np.frombuffer(data, ms.RUN)
+            if len(px):
+                self.assertTrue((runs["n"].astype(int) + 1 <= 256).all())
+            np.testing.assert_array_equal(rle_decode(data), px)
+
+    def test_long_run_is_split(self):
+        data = ms.rle_encode(np.full(600, 5, np.uint16))
+        runs = np.frombuffer(data, ms.RUN)
+        self.assertEqual([int(n) + 1 for n in runs["n"]], [256, 256, 88])
+
+
+class DirtyRectTest(unittest.TestCase):
+    def covered(self, rects, shape):
+        m = np.zeros(shape, bool)
+        for x, y, w, h in rects:
+            self.assertTrue(w > 0 and h > 0 and x + w <= shape[1] and y + h <= shape[0])
+            m[y:y + h, x:x + w] = True
+        return m
+
+    def test_first_frame_is_full(self):
+        cur = np.zeros((H, W), np.uint16)
+        self.assertEqual(ms.dirty_rects(None, cur), [(0, 0, W, H)])
+
+    def test_no_change(self):
+        cur = np.ones((H, W), np.uint16)
+        self.assertEqual(ms.dirty_rects(cur.copy(), cur), [])
+
+    def test_all_changes_covered(self):
+        rng = np.random.default_rng(1)
+        for _ in range(30):
+            a = rng.integers(0, 3, (H, W)).astype(np.uint16)
+            b = a.copy()
+            for _ in range(rng.integers(1, 8)):
+                x, y = rng.integers(0, W - 1), rng.integers(0, H - 1)
+                b[y:y + rng.integers(1, 60), x:x + rng.integers(1, 90)] += 1
+            rects = ms.dirty_rects(a, b)
+            self.assertFalse(((a != b) & ~self.covered(rects, a.shape)).any())
+
+    def test_small_change_gives_small_rect(self):
+        a = np.zeros((H, W), np.uint16)
+        b = a.copy()
+        b[100:110, 200:230] = 1
+        self.assertEqual(ms.dirty_rects(a, b), [(200, 100, 30, 10)])
+
+
+def write_xwd(path, pixels, bpp, masks, little=True, ncolors=0, name=b"Xvfb\0"):
+    h, w = pixels.shape
+    size = bpp // 8
+    stride = (w * size + 3) // 4 * 4
+    header_size = 100 + len(name)
+    fields = [header_size, 7, 2, 16 if bpp == 16 else 24, w, h, 0,
+              0 if little else 1, 32, 0 if little else 1, 32, bpp, stride,
+              5 if bpp == 16 else 4, masks[0], masks[1], masks[2],
+              6 if bpp == 16 else 8, ncolors, ncolors, w, h, 0, 0, 0]
+    order = "<" if little else ">"
+    rows = np.zeros((h, stride), np.uint8)
+    rows[:, :w * size] = pixels.astype(order + ("u2" if size == 2 else "u4")) \
+        .view(np.uint8).reshape(h, w * size)
+    with open(path, "wb") as f:
+        f.write(struct.pack(">25I", *fields) + name + b"\0" * (12 * ncolors))
+        f.write(rows.tobytes())
+
+
+class XwdTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "Xvfb_screen0")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def check(self, pixels, bpp, masks, little, expect, **kw):
+        write_xwd(self.path, pixels, bpp, masks, little, **kw)
+        fb = ms.XwdFramebuffer(self.path)
+        try:
+            self.assertEqual((fb.width, fb.height, fb.bpp), (pixels.shape[1], pixels.shape[0], bpp))
+            np.testing.assert_array_equal(fb.frame(), expect)
+            self.assertFalse(fb.replaced())
+        finally:
+            fb.close()
+
+    def test_16bpp(self):
+        rng = np.random.default_rng(2)
+        px = rng.integers(0, 65536, (H, W)).astype(np.uint16)
+        for little in (True, False):
+            self.check(px, 16, (0xF800, 0x07E0, 0x001F), little, px)
+
+    def test_32bpp(self):
+        rng = np.random.default_rng(3)
+        r, g, b = (rng.integers(0, 256, (H, 7)) for _ in range(3))
+        px = (r << 16) | (g << 8) | b
+        expect = (((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)).astype(np.uint16)
+        for little in (True, False):
+            self.check(px.astype(np.uint32), 32, (0xFF0000, 0x00FF00, 0x0000FF),
+                       little, expect, ncolors=256)
+
+    def test_wrong_file(self):
+        with open(self.path, "wb") as f:
+            f.write(b"\0" * 400)
+        with self.assertRaises(ValueError):
+            ms.XwdFramebuffer(self.path)
+
+    def test_fit(self):
+        self.assertEqual(ms.fit(np.ones((300, 500), np.uint16)).shape, (H, W))
+        small = ms.fit(np.ones((10, 10), np.uint16))
+        self.assertEqual((small[:10, :10].all(), small[10:, :].any()), (True, False))
+
+
+class BridgeTest(unittest.TestCase):
+    def test_updates_reach_the_display(self):
+        sim, dev = device()
+        rng = np.random.default_rng(4)
+        img = ms.test_pattern()
+        src = ms.ArraySource(img.copy())
+        br = ms.Bridge(dev, src)
+        self.assertEqual(br.update(), [(0, 0, W, H)])
+        np.testing.assert_array_equal(sim.fb, img)
+        sent = sim.rx_bytes
+        self.assertEqual(br.update(), [])               # nothing changed
+        self.assertEqual(sim.rx_bytes, sent)
+        for _ in range(20):
+            x, y = rng.integers(0, W - 50), rng.integers(0, H - 30)
+            src.picture[y:y + rng.integers(1, 30), x:x + rng.integers(1, 50)] = rng.integers(0, 65536)
+            br.update()
+            np.testing.assert_array_equal(sim.fb, src.picture)
+        src.picture = rng.integers(0, 65536, (H, W)).astype(np.uint16)  # noise: raw
+        br.update()
+        np.testing.assert_array_equal(sim.fb, src.picture)
+        self.assertEqual(sim.rle_pixel_errors, 0)
+        self.assertGreater(sim.frames.get(mh.CMD_BLIT, 0), 0)
+        self.assertGreater(sim.frames.get(mh.CMD_BLIT_RLE, 0), 0)
+
+    def test_small_change_is_cheap(self):
+        sim, dev = device()
+        src = ms.ArraySource(np.zeros((H, W), np.uint16))
+        br = ms.Bridge(dev, src)
+        br.update()
+        before = sim.rx_bytes
+        src.picture = src.picture.copy()
+        src.picture[10:20, 10:60] = 0xFFFF
+        br.update()
+        self.assertLess(sim.rx_bytes - before, 200)
+
+    def test_frames_fit_the_protocol(self):
+        img = np.random.default_rng(5).integers(0, 65536, (H, W)).astype(np.uint16)
+        sizes = []
+
+        class Recorder:
+            def request(self, cmd, payload):
+                sizes.append(len(payload))
+
+        ms.send_rect(Recorder(), img, 0, 0, W, H)
+        self.assertTrue(all(s <= mh.MAX_PAYLOAD for s in sizes))
+        self.assertEqual(sum(s - 8 for s in sizes), 2 * W * H)
+
+    def test_touch_becomes_clicks(self):
+        samples = [(False, 0, 0)] * 2 + [(True, 2048, 2048)] * 5 + [(False, 0, 0)] * 3
+        sim, dev = device(touch_script=iter(samples))
+        ptr = ms.NoPointer()
+        br = ms.Bridge(dev, ms.ArraySource(np.zeros((H, W), np.uint16)),
+                       ms.TouchFilter(ms.Calibration()), ptr)
+        for _ in samples:
+            br.poll_touch(force=True)
+        kinds = [e[0] for e in ptr.events]
+        self.assertEqual(kinds, ["down", "up"])
+        self.assertEqual(ptr.events[0][1:], ms.Calibration().apply(2048, 2048))
+
+    def test_default_calibration_matches_measurement(self):
+        # raw readings of the real panel at the five calibration points
+        raw = [(627, 2843), (3186, 2896), (3190, 821), (565.5, 832.5), (1906.5, 1949.5)]
+        err = ms.Calibration().errors(raw, ms.CAL_POINTS)
+        self.assertLess(max(err), 15)
+
+    def open_with(self, dev):
+        orig = mh.Mel007
+        try:
+            mh.Mel007 = lambda port: dev
+            return ms.open_display("sim")
+        finally:
+            mh.Mel007 = orig
+
+    def test_bootloader_without_firmware(self):
+        sim, dev = device()
+        sim.bootloader = True                       # APROM empty
+        with self.assertRaisesRegex(mh.Mel007Error, "no valid firmware"):
+            self.open_with(dev)
+        self.assertTrue(sim.bootloader)
+
+    def test_waiting_bootloader_is_left(self):
+        sim, dev = device()
+        sim.bootloader = True
+        sim.aprom[0:8] = struct.pack("<II", 0x20001000, 0xC1)
+        _, name = self.open_with(dev)
+        self.assertEqual(name, sim.fw_name)
+        self.assertFalse(sim.bootloader)
+
+    def test_rescue_mode_is_left_alone(self):
+        sim, dev = device()
+        sim.bootloader = sim.rescue = True
+        sim.aprom[0:8] = struct.pack("<II", 0x20001000, 0xC1)
+        with self.assertRaisesRegex(mh.Mel007Error, "rescue"):
+            self.open_with(dev)
+        self.assertTrue(sim.bootloader)
+        self.assertNotIn(mh.CMD_RUN, sim.frames)
+
+    def test_flash_from_rescue_mode(self):
+        sim, dev = device()
+        sim.bootloader = sim.rescue = True
+        img = FlashTest.image(None)
+        self.assertEqual(dev.flash_firmware(img, log=lambda s: None), sim.fw_name)
+        self.assertFalse(sim.rescue)
+        self.assertNotIn(mh.CMD_BOOTLOADER, sim.frames)
+
+
+class TouchTest(unittest.TestCase):
+    def test_filter_debounce(self):
+        f = ms.TouchFilter(ms.Calibration())
+        ev = []
+        for s in [(True, 100, 100), (False, 0, 0), (True, 100, 100)]:
+            ev += f.feed(*s)
+        self.assertEqual(ev, [])                    # single samples ignored
+        ev += f.feed(True, 100, 100)
+        self.assertEqual([e[0] for e in ev], ["down"])
+        for a in range(100, 2000, 200):
+            ev += f.feed(True, a, 100)
+        self.assertIn("move", [e[0] for e in ev])
+        ev += f.feed(False, 0, 0)
+        self.assertNotEqual(ev[-1][0], "up")       # one miss is not a release
+        ev += f.feed(False, 0, 0)
+        self.assertEqual(ev[-1][0], "up")
+
+    def test_median_drops_spike(self):
+        f = ms.TouchFilter(ms.Calibration(), smooth=3)
+        f.feed(True, 2000, 2000)
+        f.feed(True, 2000, 2000)
+        ev = f.feed(True, 4000, 0)                  # one wild reading
+        self.assertEqual(ev, [])
+
+    @staticmethod
+    def panel(x, y):
+        """A made-up panel: axes swapped, b mirrored, offsets and noise."""
+        a = 300 + y * (3600 / 320)
+        b = 3800 - x * (3500 / 480)
+        return a, b
+
+    def test_calibration_solve(self):
+        raw = [self.panel(x, y) for x, y in ms.CAL_POINTS]
+        cal = ms.Calibration.solve(raw, ms.CAL_POINTS)
+        self.assertLess(max(cal.errors(raw, ms.CAL_POINTS)), 0.6)
+        self.assertEqual(cal.apply(*self.panel(100, 200)), (100, 200))
+        self.assertEqual(cal.apply(-5000, -5000)[0] >= 0, True)   # clamped
+
+    def test_calibration_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sub", "cal.json")
+            cal, ok = ms.Calibration.load(path)
+            self.assertFalse(ok)
+            ms.Calibration([[0.1, 0, 1], [0, 0.1, 2]]).save(path, note="x")
+            cal, ok = ms.Calibration.load(path)
+            self.assertTrue(ok)
+            self.assertEqual(cal.apply(100, 100), (11, 12))
+
+    def test_calibrate_with_sim(self):
+        def script():
+            for x, y in ms.CAL_POINTS:
+                a, b = self.panel(x, y)
+                for i in range(8):
+                    yield (True, int(a + (i % 3) - 1), int(b))
+                for _ in range(8):
+                    yield (False, 0, 0)
+
+        sim, dev = device(touch_script=script())
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cal.json")
+            cal, err = ms.calibrate(dev, path, timeout=5, poll=0)
+            self.assertLess(max(err), 1.5)
+            self.assertTrue(os.path.exists(path))
+        self.assertEqual(len([t for t in sim.texts if "KREUZ" in t[2]]), 5)
+
+
+class FlashTest(unittest.TestCase):
+    def image(self, size=7388):
+        img = bytearray(np.random.default_rng(6).integers(0, 256, size, dtype=np.uint8))
+        img[0:8] = struct.pack("<II", 0x20001000, 0xC1)
+        return bytes(img)
+
+    def test_flash_through_bootloader(self):
+        sim, dev = device()
+        sim.aprom[:] = b"\x00" * len(sim.aprom)     # old firmware, all bits 0
+        img = self.image()
+        logs = []
+        name = dev.flash_firmware(img, log=logs.append)
+        self.assertEqual(name, sim.fw_name)
+        self.assertFalse(sim.bootloader)
+        self.assertEqual(bytes(sim.aprom[:len(img)]), img)
+        self.assertIn("verified", logs)
+        self.assertEqual(sim.frames[mh.CMD_BOOTLOADER], 1)
+
+    def test_bad_image_refused(self):
+        sim, dev = device()
+        with self.assertRaises(ValueError):
+            dev.flash_firmware(b"\xff" * 1024)
+        self.assertFalse(sim.bootloader)
+
+    def test_run_needs_valid_app(self):
+        sim, dev = device()
+        sim.bootloader = True
+        with self.assertRaises(mh.Mel007Error):
+            dev.request(mh.CMD_RUN)
+
+    def test_crc_error_reported(self):
+        sim, dev = device()
+        sim.write(bytes([0xA5, 0x01, 0, 0, 0x55]))
+        self.assertEqual(sim.read(6)[2], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

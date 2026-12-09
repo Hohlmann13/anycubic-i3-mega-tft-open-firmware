@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+# A simulated MEL007 display for tests without hardware: behaves like the
+# serial port of the display (write / read), speaks the protocol of
+# firmware/main.c and firmware/boot.c and keeps the picture in memory.
+#
+#   sim = Mel007Sim()
+#   dev = mel007_host.Mel007(None, ser=sim)
+#   dev.fill(0, 0, 480, 320, 0xF800)
+#   sim.fb[0, 0]  -> 0xF800
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import struct
+
+import numpy as np
+
+import mel007_host as mh
+
+ST_OK, ST_CRC, ST_UNKNOWN, ST_ARGS, ST_FLASH = 0, 1, 2, 3, 6
+
+
+class Mel007Sim:
+    """Fake serial port with a display behind it."""
+
+    def __init__(self, fw_name="MEL007-FW 0.3", bl_name="MEL007-BL 0.1",
+                 usb=False, touch_script=None):
+        self.fw_name, self.bl_name, self.usb = fw_name, bl_name, usb
+        self.fb = np.zeros((mh.HEIGHT, mh.WIDTH), np.uint16)
+        self.aprom = bytearray(b"\xff" * mh.APROM_SIZE)
+        self.bootloader = False
+        self.rescue = False                 # bootloader held by a finger
+        self.inbuf = bytearray()
+        self.outbuf = bytearray()
+        self.timeout = 1.0
+        self.is_open = True
+        self.touch_script = touch_script    # callable or iterable of samples
+        self.texts = []                     # (x, y, text)
+        self.beeps = []
+        self.frames = {}                    # command -> count
+        self.rx_bytes = 0
+        self.rle_pixel_errors = 0           # RLE streams with a wrong length
+
+    # ---- serial port interface ----
+
+    def open(self):
+        self.is_open = True
+
+    def close(self):
+        self.is_open = False
+
+    def reset_input_buffer(self):
+        self.outbuf.clear()
+
+    def write(self, data):
+        self.rx_bytes += len(data)
+        self.inbuf += data
+        self._process()
+        return len(data)
+
+    def read(self, n):
+        out = bytes(self.outbuf[:n])
+        del self.outbuf[:n]
+        return out
+
+    # ---- protocol ----
+
+    def _reply(self, cmd, status, payload=b""):
+        body = bytes([cmd, status]) + struct.pack("<H", len(payload)) + payload
+        self.outbuf += bytes([mh.SYNC_DEV]) + body + bytes([mh.crc8(body)])
+
+    def _process(self):
+        while True:
+            start = self.inbuf.find(bytes([mh.SYNC_HOST]))
+            if start < 0:
+                self.inbuf.clear()
+                return
+            del self.inbuf[:start]
+            if len(self.inbuf) < 4:
+                return
+            length = self.inbuf[2] | (self.inbuf[3] << 8)
+            if len(self.inbuf) < 5 + length:
+                return
+            frame = bytes(self.inbuf[1:5 + length])
+            del self.inbuf[:5 + length]
+            cmd, payload, crc = frame[0], frame[3:-1], frame[-1]
+            self.frames[cmd] = self.frames.get(cmd, 0) + 1
+            if mh.crc8(frame[:-1]) != crc:
+                self._reply(cmd, ST_CRC)
+                continue
+            if self.bootloader:
+                self._boot(cmd, payload)
+            else:
+                self._firmware(cmd, payload)
+
+    @staticmethod
+    def _rect_ok(x, y, w, h):
+        return w and h and x + w <= mh.WIDTH and y + h <= mh.HEIGHT
+
+    def _blit(self, cmd, p):
+        if len(p) < 8:
+            return ST_ARGS
+        x, y, w, h = struct.unpack_from("<4H", p)
+        if not self._rect_ok(x, y, w, h):
+            return ST_ARGS
+        data = p[8:]
+        if cmd == mh.CMD_BLIT:
+            px = np.frombuffer(data[:len(data) // 2 * 2], "<u2")
+            status = ST_OK if len(data) == 2 * w * h else ST_ARGS
+        else:
+            runs = np.frombuffer(data[:len(data) // 3 * 3],
+                                 np.dtype([("n", "u1"), ("c", "<u2")]))
+            px = np.repeat(runs["c"], runs["n"].astype(np.int64) + 1)
+            status = ST_OK
+            if len(px) != w * h:
+                self.rle_pixel_errors += 1
+        n = min(len(px), w * h)
+        win = self.fb[y:y + h, x:x + w].reshape(-1).copy()
+        win[:n] = px[:n]
+        self.fb[y:y + h, x:x + w] = win.reshape(h, w)
+        return status
+
+    def _touch(self):
+        s = self.touch_script
+        if s is None:
+            return (False, 0, 0)
+        if callable(s):
+            return s()
+        try:
+            return next(s)
+        except StopIteration:
+            self.touch_script = None
+            return (False, 0, 0)
+
+    def _firmware(self, cmd, p):
+        if cmd in (mh.CMD_BLIT, mh.CMD_BLIT_RLE):
+            self._reply(cmd, self._blit(cmd, p))
+        elif cmd == mh.CMD_PING:
+            flags = 1 | (8 if self.usb else 0)
+            self._reply(cmd, ST_OK, self.fw_name.encode() + b"\0" + bytes([flags]))
+        elif cmd == mh.CMD_FILL:
+            if len(p) != 10:
+                return self._reply(cmd, ST_ARGS)
+            x, y, w, h, c = struct.unpack("<5H", p)
+            if not self._rect_ok(x, y, w, h):
+                return self._reply(cmd, ST_ARGS)
+            self.fb[y:y + h, x:x + w] = c
+            self._reply(cmd, ST_OK)
+        elif cmd == mh.CMD_TOUCH:
+            pressed, a, b = self._touch()
+            self._reply(cmd, ST_OK, struct.pack("<BHH", int(pressed), a, b))
+        elif cmd == mh.CMD_BEEP:
+            if len(p) != 4:
+                return self._reply(cmd, ST_ARGS)
+            self.beeps.append(struct.unpack("<2H", p))
+            self._reply(cmd, ST_OK)
+        elif cmd == mh.CMD_TEXT:
+            if not 10 <= len(p) <= 60:
+                return self._reply(cmd, ST_ARGS)
+            x, y, scale = struct.unpack_from("<HHB", p)
+            s = p[9:].decode("ascii")
+            self.texts.append((x, y, s))
+            self._reply(cmd, ST_OK, struct.pack("<H", x + 6 * scale * len(s)))
+        elif cmd == mh.CMD_RAW:
+            self._reply(cmd, ST_OK if p else ST_ARGS)
+        elif cmd == mh.CMD_BOOTLOADER:
+            self._reply(cmd, ST_OK)
+            self.bootloader = True
+        else:
+            self._reply(cmd, ST_UNKNOWN)
+
+    def _app_valid(self):
+        sp, pc = struct.unpack_from("<II", self.aprom)
+        return 0x20000000 < sp <= 0x20001000 and pc & 1 and pc < mh.APROM_SIZE
+
+    def _boot(self, cmd, p):
+        addr = struct.unpack_from("<I", p)[0] if len(p) >= 4 else 0
+        size = mh.APROM_SIZE
+        if cmd == mh.CMD_PING:
+            flags = 4 | 1 | (mh.FLAG_RESCUE if self.rescue else 0)
+            self._reply(cmd, ST_OK, self.bl_name.encode() + b"\0" + bytes([flags]))
+        elif cmd == mh.CMD_BOOTLOADER:
+            self._reply(cmd, ST_OK)
+        elif cmd == mh.CMD_ERASE:
+            n = struct.unpack_from("<I", p, 4)[0] if len(p) == 8 else 0
+            if not n or addr % mh.FLASH_PAGE or addr >= size or n > size - addr:
+                return self._reply(cmd, ST_ARGS)
+            end = addr + -(-n // mh.FLASH_PAGE) * mh.FLASH_PAGE
+            self.aprom[addr:end] = b"\xff" * (end - addr)
+            self._reply(cmd, ST_OK)
+        elif cmd == mh.CMD_WRITE:
+            n = len(p) - 4
+            if len(p) < 8 or n % 4 or addr % 4 or addr >= size or n > size - addr:
+                return self._reply(cmd, ST_ARGS)
+            for i in range(n):          # flash can only clear bits
+                self.aprom[addr + i] &= p[4 + i]
+            self._reply(cmd, ST_OK)
+        elif cmd == mh.CMD_READ:
+            n = struct.unpack_from("<H", p, 4)[0] if len(p) == 6 else 0
+            if not n or n > 256 or n % 4 or addr % 4 or addr >= size or n > size - addr:
+                return self._reply(cmd, ST_ARGS)
+            self._reply(cmd, ST_OK, bytes(self.aprom[addr:addr + n]))
+        elif cmd == mh.CMD_RUN:
+            if not self._app_valid():
+                return self._reply(cmd, ST_ARGS)
+            self._reply(cmd, ST_OK)
+            self.bootloader = self.rescue = False
+        else:
+            self._reply(cmd, ST_UNKNOWN)

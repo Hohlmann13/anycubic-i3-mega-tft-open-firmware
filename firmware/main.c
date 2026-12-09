@@ -1,0 +1,584 @@
+/* Own firmware for the MEL007 display board (Anycubic i3 Mega, NUC120LC1BN).
+ *
+ * Turns the board into a simple graphics terminal: a host sends framed
+ * commands over UART1 (J1, 1 Mbaud 8N1) or USB (J5, CDC serial port) to
+ * fill rectangles, blit pixels, draw text and read the resistive touch. Until the first valid frame
+ * arrives, the firmware shows a start screen and paints touch points.
+ * The protocol is described in docs/protocol.md.
+ *
+ * This file may be distributed under the terms of the GNU GPLv3 license.
+ */
+#include "nuc120.h"
+#include "clock.h"
+#include "panel.h"
+#include "usb_cdc.h"
+
+#ifndef FW_VERSION
+#define FW_VERSION      "MEL007-FW 0.3.2"
+#endif
+#define UART_BAUD       1000000u
+#define MADCTL_DEFAULT  0x28            /* landscape, BGR */
+#define FRAME_TIMEOUT   100             /* ms between bytes inside a frame */
+
+/* Protocol */
+#define SYNC_HOST       0xA5
+#define SYNC_DEV        0x5A
+enum {
+    CMD_PING = 0x01, CMD_FILL = 0x02, CMD_BLIT = 0x03, CMD_BLIT_RLE = 0x04,
+    CMD_TOUCH = 0x05, CMD_RAW = 0x06, CMD_BEEP = 0x07, CMD_TEXT = 0x08,
+    CMD_BOOTLOADER = 0x09,
+};
+enum {
+    ST_OK = 0, ST_CRC = 1, ST_UNKNOWN = 2, ST_ARGS = 3, ST_OVERFLOW = 4,
+    ST_TIMEOUT = 5,
+};
+
+static volatile uint32_t ms_ticks;
+
+/* ---- time ---- */
+
+void SysTick_Handler(void)
+{
+    ms_ticks++;
+}
+
+uint32_t millis(void)
+{
+    return ms_ticks;
+}
+
+void delay_ms(uint32_t ms)
+{
+    uint32_t t = ms_ticks;
+    while ((uint32_t)(ms_ticks - t) < ms)
+        ;
+}
+
+static void delay_us(uint32_t us)
+{
+    /* About 6 cycles per turn on the Cortex-M0. */
+    for (volatile uint32_t n = us * (hclk / 6000000u) + 1; n; n--)
+        ;
+}
+
+static void systick_start(void)
+{
+    SYST_RVR = hclk / 1000 - 1;
+    SYST_CVR = 0;
+    SYST_CSR = 7;               /* core clock, interrupt, enable */
+}
+
+/* ---- receive ring, filled by UART1 on J1 (PB4 RX, PB5 TX) and USB ----
+ * Both interrupts have the same priority, so they never interleave a
+ * byte. A host should use one of the two links at a time; the answer goes
+ * to the link the last byte came from. */
+
+#define RX_SIZE 1024u
+static volatile uint8_t rx_buf[RX_SIZE];
+static volatile uint16_t rx_head, rx_tail;
+static volatile uint8_t rx_overflow, rx_from_usb;
+
+static void rx_store(uint8_t b)
+{
+    uint16_t next = (rx_head + 1) & (RX_SIZE - 1);
+    if (next == rx_tail)
+        rx_overflow = 1;
+    else {
+        rx_buf[rx_head] = b;
+        rx_head = next;
+    }
+}
+
+void UART1_IRQHandler(void)
+{
+    while (!(UA1_FSR & FSR_RX_EMPTY)) {
+        rx_from_usb = 0;
+        rx_store(UA1_RBR);
+    }
+    uint32_t err = UA1_FSR & FSR_ERRORS;
+    if (err)
+        UA1_FSR = err;
+}
+
+/* USB: the driver only stores a packet when it fits completely, so USB
+ * never overflows the ring; the host is held off with NAK instead. */
+void USBD_IRQHandler(void)
+{
+    usb_poll();
+}
+
+unsigned usb_rx_space(void)
+{
+    return (rx_tail - rx_head - 1) & (RX_SIZE - 1);
+}
+
+void usb_rx_put(uint8_t b)
+{
+    rx_from_usb = 1;
+    rx_store(b);
+}
+
+static void usb_kick(void)
+{
+    __asm__ volatile ("cpsid i" ::: "memory");
+    usb_rx_kick();
+    __asm__ volatile ("cpsie i" ::: "memory");
+}
+
+static void uart_init(void)
+{
+    GCR_GPB_MFP |= (1u << 4) | (1u << 5);
+    UA1_FCR = FCR_RFR | FCR_TFR;        /* RX trigger level 1 byte */
+    UA1_LCR = 3;                        /* 8N1 */
+    UA1_BAUD = uart_divider(UART_BAUD);
+    UA1_IER = IER_RDA_IEN;
+    NVIC_ISER = 1u << UART1_IRQ;
+}
+
+static int rx_avail(void)
+{
+    return rx_head != rx_tail;
+}
+
+static int rx_get(void)
+{
+    uint32_t t = ms_ticks;
+    while (rx_head == rx_tail) {
+        if (usb_rx_pending)
+            usb_kick();
+        if ((uint32_t)(ms_ticks - t) > FRAME_TIMEOUT)
+            return -1;
+    }
+    uint8_t b = rx_buf[rx_tail];
+    rx_tail = (rx_tail + 1) & (RX_SIZE - 1);
+    if (usb_rx_pending)
+        usb_kick();
+    return b;
+}
+
+static uint8_t reply_usb;               /* answer the current frame over USB */
+
+static void uart_put(uint8_t b)
+{
+    uint32_t f;
+    do
+        f = UA1_FSR;
+    while ((f & FSR_TX_FULL) || FSR_TX_POINTER(f) >= 14);
+    UA1_THR = b;
+}
+
+static void tx_put(uint8_t b)
+{
+    if (reply_usb)
+        usb_putc(b);
+    else
+        uart_put(b);
+}
+
+/* ---- CRC-8, polynomial 0x07, initial value 0 ---- */
+
+static uint8_t crc8(uint8_t crc, uint8_t b)
+{
+    crc ^= b;
+    for (int i = 0; i < 8; i++)
+        crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+    return crc;
+}
+
+static void reply(uint8_t cmd, uint8_t status, const uint8_t *p, uint16_t len)
+{
+    uint8_t hdr[5] = { SYNC_DEV, cmd, status, len & 0xFF, len >> 8 };
+    uint8_t crc = 0;
+
+    for (int i = 0; i < 5; i++) {
+        tx_put(hdr[i]);
+        if (i)
+            crc = crc8(crc, hdr[i]);
+    }
+    for (uint16_t i = 0; i < len; i++) {
+        tx_put(p[i]);
+        crc = crc8(crc, p[i]);
+    }
+    tx_put(crc);
+    if (reply_usb)
+        usb_flush();
+}
+
+/* ---- buzzer on PA12 (drives Q1) ---- */
+
+static void beep(uint16_t ms, uint16_t freq)
+{
+    if (!freq)
+        freq = 2700;
+    uint32_t half = 500000u / freq;
+    uint32_t cycles = (uint32_t)ms * freq / 1000;
+    while (cycles--) {
+        GPIO_PDIO(PORTA, 12) = 1;
+        delay_us(half);
+        GPIO_PDIO(PORTA, 12) = 0;
+        delay_us(half);
+    }
+}
+
+/* ---- resistive touch: layer A = PA0/PA2, layer B = PA1/PA3 (pull-up) ---- */
+
+static void touch_mode(uint32_t pmd, uint32_t analog, int hi, int lo)
+{
+    GCR_GPA_MFP = (GCR_GPA_MFP & ~0xFu) | analog;
+    GPIO_OFFD(PORTA) = (GPIO_OFFD(PORTA) & ~(0xFu << 16)) | (analog << 16);
+    if (hi >= 0)
+        GPIO_PDIO(PORTA, hi) = 1;
+    if (lo >= 0)
+        GPIO_PDIO(PORTA, lo) = 0;
+    GPIO_PMD(PORTA) = (GPIO_PMD(PORTA) & ~0xFFu) | pmd;
+}
+
+/* Layer A driven low, layer B pulled up: B reads low when pressed. */
+static void touch_idle(void)
+{
+    GPIO_PDIO(PORTA, 0) = 0;
+    touch_mode(0x11, 0, -1, 2);
+}
+
+static uint16_t adc_read(int ch)
+{
+    uint32_t sum = 0;
+
+    ADC_ADCHER = 1u << ch;
+    for (int i = 0; i < 4; i++) {
+        ADC_ADSR = ADSR_ADF;
+        ADC_ADCR = ADCR_ADEN | ADCR_ADST;
+        while (!(ADC_ADSR & ADSR_ADF))
+            ;
+        sum += ADC_ADDR(ch) & 0xFFF;
+    }
+    return sum / 4;
+}
+
+/* Returns 1 and the raw 12 bit readings when the screen is pressed.
+ * a: position along layer A (PA0 high, PA2 low, sensed on PA1)
+ * b: position along layer B (PA1 high, PA3 low, sensed on PA0) */
+static int touch_read(uint16_t *a, uint16_t *b)
+{
+    touch_idle();
+    delay_us(100);
+    if (GPIO_PIN(PORTA) & (1u << 1))
+        return 0;
+    touch_mode(0x11, 1u << 1, 0, 2);
+    delay_us(100);
+    *a = adc_read(1);
+    touch_mode(0x44, 1u << 0, 1, 3);
+    delay_us(100);
+    *b = adc_read(0);
+    touch_idle();
+    delay_us(100);
+    return !(GPIO_PIN(PORTA) & (1u << 1));
+}
+
+static void touch_init(void)
+{
+    ADC_ADCR = ADCR_ADEN;
+    touch_idle();
+}
+
+/* ---- start screen ---- */
+
+#define C_BLACK 0x0000
+#define C_WHITE 0xFFFF
+#define C_GREY  0x8410
+#define C_BLUE  0x001F
+#define C_GREEN 0x07E0
+#define C_RED   0xF800
+#define C_YELLOW 0xFFE0
+
+static void put_dec(char *p, uint32_t v, int digits)
+{
+    for (int i = digits - 1; i >= 0; i--) {
+        p[i] = '0' + v % 10;
+        v /= 10;
+    }
+}
+
+static void start_screen(void)
+{
+    panel_fill(0, 0, PANEL_W, PANEL_H, C_BLACK);
+    panel_fill(0, 0, PANEL_W, 44, C_BLUE);
+    panel_text(12, 8, "MEL007 OPEN FIRMWARE", 3, C_WHITE, C_BLUE);
+    panel_text(12, 60, FW_VERSION, 2, C_GREEN, C_BLACK);
+    panel_text(12, 90, xtal_ok ? "CLOCK: XTAL 12 MHZ, PLL 48 MHZ"
+                               : "CLOCK: RC 22 MHZ (NO XTAL)",
+               2, xtal_ok ? C_WHITE : C_YELLOW, C_BLACK);
+    panel_text(12, 120, "J1: UART 1000000 BAUD 8N1", 2, C_WHITE, C_BLACK);
+    panel_text(12, 150, xtal_ok ? "J5: USB SERIAL (CDC)"
+                                : "J5: USB OFF (NEEDS XTAL)",
+               2, C_WHITE, C_BLACK);
+    panel_text(12, 180, "TOUCH: PRESS TO DRAW", 2, C_WHITE, C_BLACK);
+    /* colour strip and corner markers to check orientation */
+    static const uint16_t bars[8] = {
+        0xFFFF, 0xFFE0, 0x07FF, 0x07E0, 0xF81F, 0xF800, 0x001F, 0x0000,
+    };
+    for (int i = 0; i < 8; i++)
+        panel_fill(i * 60, 290, 60, 30, bars[i]);
+    panel_fill(PANEL_W - 12, 0, 12, 12, C_RED);
+}
+
+static void touch_demo(void)
+{
+    static uint32_t last;
+    uint16_t a, b;
+    char line[] = "A 0000 B 0000";
+
+    if ((uint32_t)(ms_ticks - last) < 20)
+        return;
+    last = ms_ticks;
+    if (!touch_read(&a, &b))
+        return;
+    put_dec(line + 2, a, 4);
+    put_dec(line + 9, b, 4);
+    panel_text(12, 220, line, 2, C_YELLOW, C_BLACK);
+    /* Measured on one display (five-point calibration): layer A gives x,
+     * about 596 at x = 40 and 3188 at x = 440; layer B gives y mirrored,
+     * about 2870 at y = 40 and 827 at y = 280. Good to some pixels. */
+    int32_t x = 40 + ((int32_t)a - 596) * 400 / 2592;
+    int32_t y = 40 + (2870 - (int32_t)b) * 240 / 2043;
+    x = x < 0 ? 0 : x > PANEL_W - 4 ? PANEL_W - 4 : x;
+    y = y < 0 ? 0 : y > PANEL_H - 4 ? PANEL_H - 4 : y;
+    panel_fill(x, y, 4, 4, C_RED);
+}
+
+/* ---- command handling ---- */
+
+static uint16_t get16(const uint8_t *p)
+{
+    return p[0] | (p[1] << 8);
+}
+
+static int rect_ok(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
+{
+    return w && h && x < PANEL_W && y < PANEL_H
+           && x + w <= PANEL_W && y + h <= PANEL_H;
+}
+
+/* Reads the rest of a frame and the CRC; returns the status. */
+static int finish(uint16_t left, uint8_t *crc)
+{
+    while (left--) {
+        int b = rx_get();
+        if (b < 0)
+            return ST_TIMEOUT;
+        *crc = crc8(*crc, b);
+    }
+    int c = rx_get();
+    if (c < 0)
+        return ST_TIMEOUT;
+    return c == *crc ? ST_OK : ST_CRC;
+}
+
+/* BLIT and BLIT_RLE stream their pixels straight into the panel. */
+static int do_blit(uint8_t cmd, uint16_t len, uint8_t *crc)
+{
+    uint8_t h[8];
+    int b, st = ST_OK;
+
+    if (len < 8)
+        return finish(len, crc) == ST_OK ? ST_ARGS : ST_CRC;
+    for (int i = 0; i < 8; i++) {
+        if ((b = rx_get()) < 0)
+            return ST_TIMEOUT;
+        h[i] = b;
+        *crc = crc8(*crc, b);
+    }
+    len -= 8;
+    uint16_t x = get16(h), y = get16(h + 2), w = get16(h + 4), hh = get16(h + 6);
+    uint32_t pixels = (uint32_t)w * hh;
+    if (!rect_ok(x, y, w, hh))
+        return finish(len, crc) == ST_OK ? ST_ARGS : ST_CRC;
+    panel_window(x, y, w, hh);
+    if (cmd == CMD_BLIT) {
+        if (len != pixels * 2)
+            st = ST_ARGS;
+        while (len >= 2) {
+            int lo = rx_get(), hi = rx_get();
+            if (lo < 0 || hi < 0) {
+                panel_end();
+                return ST_TIMEOUT;
+            }
+            *crc = crc8(crc8(*crc, lo), hi);
+            panel_pixel(lo | (hi << 8));
+            len -= 2;
+        }
+    } else {
+        while (len >= 3) {
+            int n = rx_get(), lo = rx_get(), hi = rx_get();
+            if (n < 0 || lo < 0 || hi < 0) {
+                panel_end();
+                return ST_TIMEOUT;
+            }
+            *crc = crc8(crc8(crc8(*crc, n), lo), hi);
+            uint16_t color = lo | (hi << 8);
+            for (int i = 0; i <= n; i++)
+                panel_pixel(color);
+            len -= 3;
+        }
+    }
+    panel_end();
+    int f = finish(len, crc);
+    return f != ST_OK ? f : st;
+}
+
+static void handle_frame(void)
+{
+    static uint8_t p[64];
+    uint8_t out[8];
+    int cmd, l0, l1, st;
+    uint8_t crc = 0;
+
+    if ((cmd = rx_get()) < 0 || (l0 = rx_get()) < 0 || (l1 = rx_get()) < 0)
+        return;
+    crc = crc8(crc8(crc8(crc, cmd), l0), l1);
+    uint16_t len = l0 | (l1 << 8);
+
+    if (cmd == CMD_BLIT || cmd == CMD_BLIT_RLE) {
+        st = do_blit(cmd, len, &crc);
+        if (st != ST_TIMEOUT)
+            reply(cmd, st, 0, 0);
+        return;
+    }
+    if (len > sizeof(p)) {
+        st = finish(len, &crc);
+        if (st != ST_TIMEOUT)
+            reply(cmd, ST_ARGS, 0, 0);
+        return;
+    }
+    for (uint16_t i = 0; i < len; i++) {
+        int b = rx_get();
+        if (b < 0)
+            return;
+        p[i] = b;
+        crc = crc8(crc, b);
+    }
+    st = finish(0, &crc);
+    if (st == ST_TIMEOUT)
+        return;
+    if (st != ST_OK) {
+        reply(cmd, st, 0, 0);
+        return;
+    }
+
+    switch (cmd) {
+    case CMD_PING: {
+        static const char v[] = FW_VERSION;
+        uint8_t r[sizeof(v) + 1];
+        for (unsigned i = 0; i < sizeof(v) - 1; i++)
+            r[i] = v[i];
+        r[sizeof(v) - 1] = 0;
+        /* bit 0 crystal, 1 receive overflow, 3 configured by a USB host */
+        r[sizeof(v)] = (xtal_ok ? 1 : 0) | (rx_overflow ? 2 : 0)
+                       | (usb_ready() ? 8 : 0);
+        rx_overflow = 0;
+        reply(cmd, ST_OK, r, sizeof(r));
+        break;
+    }
+    case CMD_FILL:
+        if (len != 10 || !rect_ok(get16(p), get16(p + 2), get16(p + 4),
+                                  get16(p + 6))) {
+            reply(cmd, ST_ARGS, 0, 0);
+            break;
+        }
+        panel_fill(get16(p), get16(p + 2), get16(p + 4), get16(p + 6),
+                   get16(p + 8));
+        reply(cmd, ST_OK, 0, 0);
+        break;
+    case CMD_TOUCH: {
+        uint16_t a = 0, b = 0;
+        out[0] = touch_read(&a, &b);
+        out[1] = a & 0xFF; out[2] = a >> 8;
+        out[3] = b & 0xFF; out[4] = b >> 8;
+        reply(cmd, ST_OK, out, 5);
+        break;
+    }
+    case CMD_RAW:
+        if (len < 1) {
+            reply(cmd, ST_ARGS, 0, 0);
+            break;
+        }
+        panel_cmd(p[0]);
+        for (uint16_t i = 1; i < len; i++)
+            panel_data(p[i]);
+        panel_end();
+        reply(cmd, ST_OK, 0, 0);
+        break;
+    case CMD_BEEP:
+        if (len != 4) {
+            reply(cmd, ST_ARGS, 0, 0);
+            break;
+        }
+        beep(get16(p), get16(p + 2));
+        reply(cmd, ST_OK, 0, 0);
+        break;
+    case CMD_TEXT:
+        /* x, y, scale, fg, bg, then the text (no terminator) */
+        if (len < 10 || len > 60) {
+            reply(cmd, ST_ARGS, 0, 0);
+            break;
+        }
+        {
+            char s[52];
+            uint16_t n = len - 9;
+            for (uint16_t i = 0; i < n; i++)
+                s[i] = p[9 + i];
+            s[n] = 0;
+            uint16_t end = panel_text(get16(p), get16(p + 2), s, p[4],
+                                      get16(p + 5), get16(p + 7));
+            out[0] = end & 0xFF;
+            out[1] = end >> 8;
+            reply(cmd, ST_OK, out, 2);
+        }
+        break;
+    case CMD_BOOTLOADER:
+        /* Answer first (reply() waits for USB), then restart into the
+         * bootloader in the LDROM; the reset also drops the USB link. */
+        reply(cmd, ST_OK, 0, 0);
+        while (!(UA1_FSR & FSR_TE_FLAG))
+            ;
+        BOOT_MAGIC_ADDR = BOOT_MAGIC_STAY;
+        reboot_to(1);
+        break;
+    default:
+        reply(cmd, ST_UNKNOWN, 0, 0);
+        break;
+    }
+}
+
+int main(void)
+{
+    int host_seen = 0;
+
+    clock_init();
+    systick_start();
+    panel_gpio_init();
+    touch_init();
+    uart_init();
+    if (xtal_ok) {              /* USB needs the 48 MHz from the crystal PLL */
+        usb_init();             /* includes 100 ms of USB disconnect */
+        reg_lock();
+        NVIC_ISER = 1u << USBD_IRQ;
+    } else
+        delay_ms(120);          /* panel power-on reset time */
+    panel_init(MADCTL_DEFAULT);
+    start_screen();
+    beep(60, 2700);
+
+    for (;;) {
+        if (rx_avail()) {
+            int b = rx_get();
+            if (b == SYNC_HOST) {
+                reply_usb = rx_from_usb;
+                host_seen = 1;
+                handle_frame();
+            }
+        } else if (!host_seen) {
+            touch_demo();
+        }
+    }
+}

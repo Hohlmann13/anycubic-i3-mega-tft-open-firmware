@@ -1,0 +1,154 @@
+# MEL007 open firmware protocol
+
+Applies to the firmware ([firmware/main.c](../firmware/main.c), version
+0.3.x) and the bootloader in the LDROM
+([firmware/boot.c](../firmware/boot.c)). This is not the stock Anycubic
+`A`/`J` text protocol.
+
+Host implementation: [tools/mel007_host.py](../tools/mel007_host.py)
+(Python, pyserial).
+
+## Links
+
+* **J5, USB:** CDC-ACM serial port, `1209:0001` (pid.codes test ID,
+  development only). Windows binds it without a driver (COMx), Linux as
+  `/dev/ttyACM0`. The baud rate the host sets is ignored. Needs the
+  crystal: USB runs from the 48 MHz PLL.
+* **J1, UART1** (PB4 = RX, PB5 = TX): **1,000,000 baud, 8N1**, no flow
+  control. The clock comes from the 12 MHz crystal, so the baud rate is
+  exact.
+* The firmware answers on the link the frame came in on. Use one link at a
+  time.
+
+If you use an Arduino Uno as USB-serial bridge on J1 (ATmega held in
+reset), keep DTR and RTS low, otherwise the Uno resets. Its receive buffer
+overruns on answers longer than about 200 bytes at 1 Mbaud, which is why
+the host tool reads back in 128-byte blocks. A real USB-serial adapter,
+the Pi's UART or USB do not have this problem.
+
+## Frames
+
+All numbers are little endian.
+
+| Direction | Layout |
+|---|---|
+| host → display | `A5` · command (1) · length (2) · payload · CRC (1) |
+| display → host | `5A` · command (1) · status (1) · length (2) · payload · CRC (1) |
+
+CRC-8, polynomial 0x07, initial value 0, over everything after the sync
+byte. Every command gets exactly one answer, sent after it has been
+executed. The host waits for the answer before sending the next command;
+that is the flow control. If no byte arrives for 100 ms inside a frame,
+the firmware drops the frame without an answer.
+
+Status: 0 = ok, 1 = bad CRC, 2 = unknown command, 3 = bad arguments,
+4 = overflow, 5 = timeout, 6 = flash error (bootloader only).
+
+## Firmware commands
+
+| No. | Name | Payload to the display | Answer payload |
+|---|---|---|---|
+| 0x01 | PING | – | version string, 0 byte, flags (below) |
+| 0x02 | FILL | x, y, w, h, colour (2 bytes each) | – |
+| 0x03 | BLIT | x, y, w, h (2 each), then w·h pixels RGB565 (2 bytes each, row by row) | – |
+| 0x04 | BLIT_RLE | x, y, w, h (2 each), then runs of 3 bytes: count−1 (1), colour (2) | – |
+| 0x05 | TOUCH | – | pressed (1), a (2), b (2): raw values 0–4095 |
+| 0x06 | RAW | panel command (1), data bytes | – |
+| 0x07 | BEEP | duration ms (2), frequency Hz (2) | – |
+| 0x08 | TEXT | x, y (2 each), scale (1), foreground, background (2 each), text (ASCII, at most 51 characters) | x after the last character (2) |
+| 0x09 | BOOTLOADER | – | – (then restart into the bootloader) |
+
+PING flags: bit 0 = crystal running, bit 1 = receive buffer overflowed,
+bit 2 = the bootloader is answering, bit 3 = a USB host has configured the
+device, bit 4 = bootloader in rescue mode (finger at power-on).
+
+* Coordinates: 480 × 320 landscape, (0,0) top left. Rectangles that cross
+  the edge are rejected with status 3.
+* A frame carries at most 65,535 payload bytes, so one BLIT carries at most
+  32,763 pixels. `mel007_host.py` splits larger images by rows.
+* TOUCH: a is the position on layer PA0/PA2, b on layer PA1/PA3. The host
+  does the calibration (see [hardware.md](hardware.md#touch)).
+* RAW passes commands to the panel unchanged, for example `0x36` (MADCTL)
+  for another orientation or `0x21`/`0x20` to invert the colours.
+* TEXT knows upper case letters, digits and punctuation (5×7 font,
+  scale 1 = 6×8 pixels per character); lower case is shown as upper case.
+* BOOTLOADER answers first and then restarts the chip from the LDROM. Over
+  USB the serial port disappears briefly and comes back; the host must
+  reopen it.
+
+## Bootloader (LDROM)
+
+Lives in the 4 KB LDROM and can only rewrite the APROM (the firmware),
+never itself or the CONFIG words. Same frames, same links.
+
+| No. | Name | Payload to the display | Answer payload |
+|---|---|---|---|
+| 0x01 | PING | – | `MEL007-BL 0.3U`, 0 byte, flags (bit 2 set, bit 4 in rescue mode) |
+| 0x09 | BOOTLOADER | – | – (nothing to do, already running) |
+| 0x20 | ERASE | address (4), length (4): 512-byte pages within 0–0x7FFF | – |
+| 0x21 | WRITE | address (4), data: multiple of 4 bytes, at most 256 | – |
+| 0x22 | READ | address (4), length (2): multiple of 4, at most 256 | the data |
+| 0x23 | RUN | – | – (then starts the firmware; status 3 if the APROM holds no valid firmware) |
+
+Update sequence (`mel007_host.py PORT flash file.bin`): PING → BOOTLOADER
+→ PING until bit 2 → ERASE over the file size → WRITE in 256-byte blocks,
+**the first block with the vector table last** (an interrupted update
+never looks like a valid firmware) → READ and compare → RUN → PING until
+the firmware answers.
+
+When the bootloader runs:
+
+* At every power-on, if CONFIG0.CBS = 0 ([jailbreak.md](jailbreak.md#7-bootloader-first-config0cbs)):
+  * **finger on the screen:** beeps and stays in rescue mode without a
+    time limit (PING bit 4), reachable over USB and J1;
+  * **no valid firmware in the APROM** (for example power lost during an
+    update): stays, reachable over USB and J1;
+  * otherwise: listens on J1 for 300 ms (`mel007_host.py PORT rescue
+    file.bin` uses this window), then starts the firmware.
+* After firmware command 0x09: stays until RUN, or until 60 s pass without
+  a frame (then starts the firmware if it is valid).
+
+Variants:
+
+* `boot_usb.bin` (`MEL007-BL 0.3U`, J1 and USB, built with `-flto`, about
+  4.0 KB): recommended. It only fits without screen output, so the picture
+  freezes during an update. USB comes up only once the bootloader has
+  decided to stay, so the 300 ms window exists on J1 only.
+* `boot.bin` (`MEL007-BL 0.3`, J1 only): shows an orange bar and a
+  progress bar that fills green while writing.
+
+## Measurements
+
+Firmware 0.3 over USB (J5 directly on a Windows PC):
+
+| Operation | Time |
+|---|---|
+| PING, round trip | 0.2 ms |
+| TOUCH, round trip | 0.5 ms |
+| BLIT 240 × 120 (57.6 KB) | 334 ms, 173 KB/s |
+| Test pattern 480 × 320 through the bridge (RLE, 43 KB) | 0.29 s |
+| Noise 480 × 320 (raw, worst case, 307 KB) | 1.78 s, 172 KB/s |
+| Changed label 100 × 30 | 12 ms |
+| Page change, flat UI with 6 buttons | 76 ms |
+| Firmware update through the USB bootloader, end to end | 2.0 s (bootloader already active: 1.4 s) |
+
+Firmware 0.3 over J1 through an Arduino Uno as USB bridge:
+
+| Operation | Time |
+|---|---|
+| PING or TOUCH, round trip | 4.1 ms |
+| FILL whole screen | 44 ms |
+| BLIT 240 × 120 (57.6 KB) | 957 ms, 60 KB/s |
+| Test pattern 480 × 320 through the bridge (RLE, 43 KB) | 0.73 s |
+| Noise 480 × 320 (raw, 307 KB) | 5.1 s, 60 KB/s |
+| Changed label 100 × 30 | 45 ms |
+| Page change, flat UI with 6 buttons | 114 ms |
+
+No receive overflow (PING bit 1) after 307 KB in one go. A direct UART
+(for example the Pi's PL011) should reach about 100 KB/s at 1 Mbaud.
+
+Endurance test over USB: port reopened 20 times, then 400 random commands
+(including payloads of 56–129 bytes around the 64-byte packet
+boundaries): no error. Updates over USB three times in a row without
+error; an update deliberately interrupted after the erase leaves the
+bootloader waiting and is repaired by the next run.

@@ -1,0 +1,18 @@
+# Copies the Xvfb picture to the MEL007 display and turns touches into
+# clicks. Port and extra options: /etc/default/mel007.
+[Unit]
+Description=MEL007 display as KlipperScreen screen
+Requires=mel007-xvfb.service
+After=mel007-xvfb.service
+
+[Service]
+Type=simple
+User=@USER@
+Environment=MEL007_PORT=/dev/mel007 MEL007_ARGS=
+EnvironmentFile=-/etc/default/mel007
+ExecStart=/usr/bin/python3 -u @SRC@/mel007_screen.py run --port ${MEL007_PORT} --fbdir /run/mel007 --display :99 $MEL007_ARGS
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

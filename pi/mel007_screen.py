@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+# Screen bridge for the MEL007 display with its own firmware
+# (docs/protocol.md): makes the old i3 Mega display the screen of a
+# KlipperScreen that runs on the Pi.
+#
+# KlipperScreen runs in a virtual X server (Xvfb, 480x320) that keeps its
+# framebuffer in a file (Xvfb -fbdir). This service compares that picture
+# with what the display shows, sends only the changed areas (BLIT or
+# BLIT_RLE, whichever is smaller) and turns touches into mouse clicks.
+#
+#   python3 mel007_screen.py run --port /dev/mel007
+#   python3 mel007_screen.py calibrate --port /dev/mel007
+#   python3 mel007_screen.py pattern --port /dev/mel007   (no X needed)
+#
+# Needs python3-numpy, python3-serial and python3-xlib (or xdotool).
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import argparse
+import collections
+import json
+import mmap
+import os
+import struct
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for _d in (HERE, os.path.join(HERE, "..", "tools")):
+    if os.path.exists(os.path.join(_d, "mel007_host.py")):
+        sys.path.insert(0, _d)
+        break
+import mel007_host as mh  # noqa: E402
+
+try:
+    import serial
+    PORT_ERRORS = (mh.Mel007Error, serial.SerialException, OSError)
+except ImportError:                     # only for offline tests
+    PORT_ERRORS = (mh.Mel007Error, OSError)
+
+WIDTH, HEIGHT = mh.WIDTH, mh.HEIGHT
+DEFAULT_CALIBRATION = os.path.expanduser("~/.config/mel007/calibration.json")
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+# ---- framebuffer of Xvfb (-fbdir): an XWD file, header big endian ----
+
+XWD_HEADER = struct.Struct(">25I")
+
+
+def _channel(px, mask):
+    """Extracts one colour channel under mask and scales it to 0..255."""
+    shift = (mask & -mask).bit_length() - 1
+    bits = bin(mask).count("1")
+    v = (px & mask) >> shift
+    if bits == 8:
+        return v
+    top = (1 << bits) - 1
+    return (v * 255 + top // 2) // top
+
+
+def to_rgb565(r, g, b):
+    return (((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)).astype(np.uint16)
+
+
+class XwdFramebuffer:
+    """Live picture of an Xvfb screen started with -fbdir DIR."""
+
+    def __init__(self, path):
+        self.path = path
+        self.f = open(path, "rb")
+        try:
+            self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
+        except (ValueError, OSError):
+            self.f.close()
+            raise
+        h = XWD_HEADER.unpack_from(self.mm, 0)
+        header_size, version, fmt, _depth, width, height = h[:6]
+        byte_order, bpp, stride = h[7], h[11], h[12]
+        rmask, gmask, bmask, ncolors = h[14], h[15], h[16], h[19]
+        if version != 7 or fmt != 2:
+            raise ValueError("%s is not an XWD ZPixmap file" % path)
+        if bpp not in (16, 32):
+            raise ValueError("%d bits per pixel not supported" % bpp)
+        self.width, self.height, self.bpp, self.stride = width, height, bpp, stride
+        self.offset = header_size + 12 * ncolors
+        if self.offset + stride * height > len(self.mm):
+            raise ValueError("%s is shorter than its header says" % path)
+        self.little = byte_order == 0
+        if not (rmask and gmask and bmask):
+            rmask, gmask, bmask = ((0xF800, 0x07E0, 0x001F) if bpp == 16
+                                   else (0xFF0000, 0x00FF00, 0x0000FF))
+        self.masks = (rmask, gmask, bmask)
+        self.inode = os.fstat(self.f.fileno()).st_ino
+
+    def close(self):
+        try:
+            self.mm.close()
+        finally:
+            self.f.close()
+
+    def replaced(self):
+        """True if Xvfb was restarted and wrote a new file."""
+        try:
+            return os.stat(self.path).st_ino != self.inode
+        except OSError:
+            return True
+
+    def frame(self):
+        """The current picture as RGB565, uint16 array (height, width)."""
+        raw = np.frombuffer(self.mm, np.uint8, self.stride * self.height,
+                            self.offset).reshape(self.height, self.stride)
+        size = 2 if self.bpp == 16 else 4
+        order = "<" if self.little else ">"
+        px = raw[:, :self.width * size].copy().view(order + ("u2" if size == 2 else "u4"))
+        if size == 2 and self.masks == (0xF800, 0x07E0, 0x001F):
+            return px.astype(np.uint16)
+        px = px.astype(np.uint32)
+        r, g, b = (_channel(px, m) for m in self.masks)
+        return to_rgb565(r, g, b)
+
+
+def fit(frame):
+    """Crops or pads a picture to 480x320."""
+    if frame.shape == (HEIGHT, WIDTH):
+        return frame
+    out = np.zeros((HEIGHT, WIDTH), np.uint16)
+    h, w = min(HEIGHT, frame.shape[0]), min(WIDTH, frame.shape[1])
+    out[:h, :w] = frame[:h, :w]
+    return out
+
+
+# ---- what to send ----
+
+def dirty_rects(shown, cur, band=16):
+    """Rectangles (x, y, w, h) that cover every pixel where cur differs from
+    shown. Works in horizontal bands and merges neighbours that stay
+    compact."""
+    if shown is None or shown.shape != cur.shape:
+        return [(0, 0, cur.shape[1], cur.shape[0])]
+    diff = shown != cur
+    changed_rows = diff.any(axis=1)
+    rects = []
+    for y0 in range(0, cur.shape[0], band):
+        if not changed_rows[y0:y0 + band].any():
+            continue
+        sub = diff[y0:y0 + band]
+        cols = np.flatnonzero(sub.any(axis=0))
+        rows = np.flatnonzero(sub.any(axis=1))
+        rects.append((int(cols[0]), y0 + int(rows[0]),
+                      int(cols[-1] - cols[0] + 1), int(rows[-1] - rows[0] + 1)))
+    merged = []
+    for r in rects:
+        if merged:
+            x, y, w, h = merged[-1]
+            if r[1] - (y + h) <= band:
+                x0, x1 = min(x, r[0]), max(x + w, r[0] + r[2])
+                y1 = r[1] + r[3]
+                area = (x1 - x0) * (y1 - y)
+                if area <= 1.25 * (w * h + r[2] * r[3]) + 4096:
+                    merged[-1] = (x0, y, x1 - x0, y1 - y)
+                    continue
+        merged.append(r)
+    return merged
+
+
+RUN = np.dtype([("n", "u1"), ("c", "<u2")])        # packed, 3 bytes
+
+
+def rle_encode(pixels):
+    """Runs (count - 1, colour) with count 1..256 for a 1-D uint16 array."""
+    n = len(pixels)
+    if n == 0:
+        return b""
+    starts = np.concatenate(([0], np.flatnonzero(pixels[1:] != pixels[:-1]) + 1))
+    lengths = np.diff(np.concatenate((starts, [n])))
+    pieces = (lengths + 255) // 256
+    colors = np.repeat(pixels[starts], pieces)
+    counts = np.full(len(colors), 256, dtype=np.int64)
+    counts[np.cumsum(pieces) - 1] = lengths - 256 * (pieces - 1)
+    out = np.empty(len(colors), RUN)
+    out["n"] = counts - 1
+    out["c"] = colors
+    return out.tobytes()
+
+
+def send_rect(dev, frame, x, y, w, h, between=None):
+    """Sends one rectangle of frame; returns the bytes sent. Splits it into
+    row blocks that fit into one protocol frame."""
+    sent = 0
+    rows_per = max(1, (mh.MAX_PAYLOAD - 8) // (2 * w))
+    for r0 in range(y, y + h, rows_per):
+        n = min(rows_per, y + h - r0)
+        flat = np.ascontiguousarray(frame[r0:r0 + n, x:x + w]).reshape(-1)
+        head = struct.pack("<4H", x, r0, w, n)
+        rle = rle_encode(flat)
+        if len(rle) < 2 * flat.size:
+            dev.request(mh.CMD_BLIT_RLE, head + rle)
+            sent += len(rle) + 8
+        else:
+            dev.request(mh.CMD_BLIT, head + flat.astype("<u2").tobytes())
+            sent += 2 * flat.size + 8
+        if between:
+            between()
+    return sent
+
+
+# ---- touch ----
+
+class Calibration:
+    """Maps raw touch readings (a, b) to screen pixels with an affine
+    transform: [x, y] = M @ [a, b, 1]. Covers swapped and mirrored axes."""
+
+    def __init__(self, matrix=None):
+        if matrix is None:      # measured on one MEL007 board:
+            # layer A gives x, layer B gives y mirrored; good to ~10 px
+            matrix = [[0.1543, 0.0, -48.4],
+                      [0.0, -0.1172, 377.3]]
+        self.m = np.array(matrix, dtype=float)
+
+    def apply(self, a, b):
+        x, y = self.m @ np.array([a, b, 1.0])
+        return (int(round(min(max(x, 0), WIDTH - 1))),
+                int(round(min(max(y, 0), HEIGHT - 1))))
+
+    @classmethod
+    def solve(cls, raw, screen):
+        """Least squares fit from at least 3 point pairs."""
+        a = np.array([[ra, rb, 1.0] for ra, rb in raw])
+        s = np.array(screen, dtype=float)
+        mx = np.linalg.lstsq(a, s[:, 0], rcond=None)[0]
+        my = np.linalg.lstsq(a, s[:, 1], rcond=None)[0]
+        return cls([mx.tolist(), my.tolist()])
+
+    def errors(self, raw, screen):
+        return [float(np.hypot(*(np.array(self.apply(*r)) - np.array(s))))
+                for r, s in zip(raw, screen)]
+
+    @classmethod
+    def load(cls, path):
+        try:
+            with open(path) as f:
+                return cls(json.load(f)["matrix"]), True
+        except (OSError, ValueError, KeyError):
+            return cls(), False
+
+    def save(self, path, **extra):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        data = {"matrix": self.m.tolist()}
+        data.update(extra)
+        with open(path, "w") as f:
+            json.dump(data, f, indent=1)
+
+
+class TouchFilter:
+    """Turns raw TOUCH samples into down / move / up events. A press counts
+    after press_samples readings in a row, a release after release_samples;
+    positions are the median of the last few readings."""
+
+    def __init__(self, calibration, press_samples=2, release_samples=2,
+                 smooth=3, move_px=2):
+        self.cal = calibration
+        self.press_samples, self.release_samples = press_samples, release_samples
+        self.move_px = move_px
+        self.raw = collections.deque(maxlen=smooth)
+        self.hits = self.misses = 0
+        self.down = False
+        self.pos = (0, 0)
+
+    def feed(self, pressed, a, b):
+        events = []
+        if pressed:
+            self.hits += 1
+            self.misses = 0
+            self.raw.append((a, b))
+            ma = float(np.median([r[0] for r in self.raw]))
+            mb = float(np.median([r[1] for r in self.raw]))
+            pos = self.cal.apply(ma, mb)
+            if not self.down:
+                if self.hits >= self.press_samples:
+                    self.down = True
+                    self.pos = pos
+                    events.append(("down",) + pos)
+            elif max(abs(pos[0] - self.pos[0]), abs(pos[1] - self.pos[1])) >= self.move_px:
+                self.pos = pos
+                events.append(("move",) + pos)
+        else:
+            self.misses += 1
+            self.hits = 0
+            if self.down and self.misses >= self.release_samples:
+                self.down = False
+                self.raw.clear()
+                events.append(("up",) + self.pos)
+            elif not self.down:
+                self.raw.clear()
+        return events
+
+
+class XTestPointer:
+    """Mouse clicks into the X server through the XTEST extension."""
+
+    def __init__(self, display):
+        from Xlib import X
+        from Xlib import display as xdisplay
+        from Xlib.ext import xtest
+        self.X, self.xtest = X, xtest
+        self.d = xdisplay.Display(display)
+        if not self.d.has_extension("XTEST"):
+            raise RuntimeError("X server %s has no XTEST" % display)
+
+    def event(self, kind, x, y):
+        self.xtest.fake_input(self.d, self.X.MotionNotify, x=x, y=y)
+        if kind == "down":
+            self.xtest.fake_input(self.d, self.X.ButtonPress, 1)
+        elif kind == "up":
+            self.xtest.fake_input(self.d, self.X.ButtonRelease, 1)
+        self.d.sync()
+
+
+class XdotoolPointer:
+    """Fallback without python3-xlib: one xdotool call per event."""
+
+    def __init__(self, display):
+        self.env = dict(os.environ, DISPLAY=display)
+
+    def event(self, kind, x, y):
+        cmd = ["xdotool", "mousemove", str(x), str(y)]
+        if kind == "down":
+            cmd += ["mousedown", "1"]
+        elif kind == "up":
+            cmd += ["mouseup", "1"]
+        subprocess.run(cmd, env=self.env, check=False)
+
+
+class UinputTouch:
+    """A Linux touchscreen device (python3-evdev), for an X server with
+    libinput (Xorg) instead of Xvfb. Untested."""
+
+    def __init__(self, _display=None):
+        from evdev import AbsInfo, UInput, ecodes as e
+        self.e = e
+        caps = {
+            e.EV_KEY: [e.BTN_TOUCH],
+            e.EV_ABS: [(e.ABS_X, AbsInfo(0, 0, WIDTH - 1, 0, 0, 0)),
+                       (e.ABS_Y, AbsInfo(0, 0, HEIGHT - 1, 0, 0, 0))],
+        }
+        self.ui = UInput(caps, name="MEL007 Touch", input_props=[e.INPUT_PROP_DIRECT])
+
+    def event(self, kind, x, y):
+        e = self.e
+        self.ui.write(e.EV_ABS, e.ABS_X, x)
+        self.ui.write(e.EV_ABS, e.ABS_Y, y)
+        if kind in ("down", "up"):
+            self.ui.write(e.EV_KEY, e.BTN_TOUCH, 1 if kind == "down" else 0)
+        self.ui.syn()
+
+
+class NoPointer:
+    def __init__(self, _display=None):
+        self.events = []
+
+    def event(self, kind, x, y):
+        self.events.append((kind, x, y))
+
+
+POINTERS = {"xtest": XTestPointer, "xdotool": XdotoolPointer,
+            "uinput": UinputTouch, "none": NoPointer}
+
+
+def make_pointer(kind, display):
+    if kind != "auto":
+        return POINTERS[kind](display)
+    try:
+        return XTestPointer(display)
+    except ImportError:
+        log("python3-xlib missing, using xdotool")
+        return XdotoolPointer(display)
+
+
+# ---- the bridge ----
+
+class Bridge:
+    def __init__(self, dev, source, touch_filter=None, pointer=None,
+                 max_fps=20.0, band=16, touch_interval=0.02):
+        self.dev, self.source = dev, source
+        self.touch_filter, self.pointer = touch_filter, pointer
+        self.period = 1.0 / max_fps
+        self.band = band
+        self.touch_interval = touch_interval
+        self.shown = None
+        self.last_touch = 0.0
+        self.bytes_sent = 0
+        self.updates = 0
+
+    def update(self):
+        """Sends what changed since the last call; returns the rectangles."""
+        cur = fit(self.source.frame())
+        rects = dirty_rects(self.shown, cur, self.band)
+        if rects:
+            shown, self.shown = self.shown, None    # unknown while sending
+            try:
+                for r in rects:
+                    self.bytes_sent += send_rect(self.dev, cur, *r,
+                                                 between=self.poll_touch)
+            except BaseException:
+                self.shown = None
+                raise
+            self.shown = cur
+            self.updates += 1
+            del shown
+        return rects
+
+    def poll_touch(self, force=False):
+        if self.touch_filter is None:
+            return
+        now = time.monotonic()
+        if not force and now - self.last_touch < self.touch_interval:
+            return
+        self.last_touch = now
+        pressed, a, b = self.dev.touch()
+        for ev in self.touch_filter.feed(pressed, a, b):
+            if self.pointer is not None:
+                self.pointer.event(*ev)
+
+    def loop(self, should_stop=lambda: False):
+        while not should_stop():
+            t = time.monotonic()
+            self.update()
+            self.poll_touch(force=True)
+            while time.monotonic() - t < self.period:
+                self.poll_touch()
+                time.sleep(0.005)
+
+
+# ---- commands ----
+
+def open_display(port):
+    """Opens the display and makes sure its firmware runs. A bootloader that
+    was left waiting (a stray byte on J1 at power-on, an aborted update
+    with the firmware still valid) is told to start the firmware; in
+    rescue mode (finger on the screen at power-on) it is left alone for
+    mel007_flash.sh."""
+    dev = mh.Mel007(port)
+    try:
+        name, flags = dev.ping_raw()
+        if flags & mh.FLAG_BOOTLOADER:
+            if flags & mh.FLAG_RESCUE:
+                raise mh.Mel007Error("%s: rescue mode, waiting for a firmware "
+                                     "update (pi/mel007_flash.sh)" % name)
+            try:
+                name = dev.run_firmware()
+            except mh.Mel007Error:
+                raise mh.Mel007Error("%s: no valid firmware, flash one with "
+                                     "pi/mel007_flash.sh" % name)
+            log("display was waiting in the bootloader, started %s" % name)
+    except BaseException:
+        dev.close()
+        raise
+    return dev, name
+
+
+def cmd_run(args):
+    cal, calibrated = Calibration.load(args.calibration)
+    if not calibrated:
+        log("no calibration in %s, using a guess (run 'calibrate')" % args.calibration)
+    fb_path = os.path.join(args.fbdir, "Xvfb_screen0")
+    last_error = None
+    while True:
+        dev = fb = None
+        try:
+            dev, name = open_display(args.port)
+            log("display: %s on %s" % (name, args.port))
+            fb = XwdFramebuffer(fb_path)
+            log("framebuffer: %s, %dx%d, %d bpp" % (fb_path, fb.width, fb.height, fb.bpp))
+            pointer = make_pointer(args.pointer, args.display)
+            bridge = Bridge(dev, fb, TouchFilter(cal), pointer, max_fps=args.fps)
+            last_error = None
+            bridge.loop(should_stop=fb.replaced)
+            log("Xvfb restarted, reopening")
+        except PORT_ERRORS + (ValueError, RuntimeError) as e:
+            msg = "%s: %s" % (type(e).__name__, e)
+            if msg != last_error:           # do not fill the journal
+                log(msg + "; retrying every 2 s")
+                last_error = msg
+            time.sleep(2)
+        finally:
+            for obj in (dev, fb):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except PORT_ERRORS:
+                        pass
+
+
+class ArraySource:
+    """A fixed picture as frame source (pattern command, tests). Like every
+    source it hands out a fresh array: the bridge keeps the last one as
+    "what the display shows"."""
+
+    def __init__(self, frame):
+        self.picture = frame
+
+    def frame(self):
+        return self.picture.copy()
+
+
+def test_pattern():
+    y, x = np.mgrid[0:HEIGHT, 0:WIDTH]
+    r = (x * 255 // (WIDTH - 1)).astype(np.uint32)
+    g = (y * 255 // (HEIGHT - 1)).astype(np.uint32)
+    b = np.full_like(r, 96)
+    img = to_rgb565(r, g, b)
+    img[0:40, :] = 0x001F                                   # title bar
+    for i, c in enumerate((0xF800, 0x07E0, 0x001F, 0xFFFF, 0x0000, 0xFFE0)):
+        img[260:310, 20 + i * 75:85 + i * 75] = c           # colour boxes
+    img[::40, :] = 0xFFFF                                   # grid
+    img[:, ::40] = 0xFFFF
+    return img
+
+
+def cmd_pattern(args):
+    dev, name = open_display(args.port)
+    try:
+        log("display: %s" % name)
+        img = test_pattern()
+        t = time.time()
+        n = send_rect(dev, img, 0, 0, WIDTH, HEIGHT)
+        dt = time.time() - t
+        log("full picture: %d bytes in %.2f s (%.0f kB/s)" % (n, dt, n / dt / 1000))
+        noise = np.random.default_rng(1).integers(0, 65536, (HEIGHT, WIDTH),
+                                                  dtype=np.uint16)
+        t = time.time()
+        n = send_rect(dev, noise, 0, 0, WIDTH, HEIGHT)
+        dt = time.time() - t
+        log("noise (worst case, raw): %d bytes in %.2f s (%.0f kB/s)"
+            % (n, dt, n / dt / 1000))
+        send_rect(dev, img, 0, 0, WIDTH, HEIGHT)
+        dev.text(10, 10, "MEL007 TESTBILD", 3, 0xFFFF, 0x001F)
+    finally:
+        dev.close()
+
+
+CAL_POINTS = [(40, 40), (440, 40), (440, 280), (40, 280), (240, 160)]
+
+
+def _cross(dev, x, y, color):
+    dev.fill(x - 10, y, 21, 1, color)
+    dev.fill(x, y - 10, 1, 21, color)
+
+
+def wait_tap(dev, timeout=30.0, poll=0.02):
+    """Waits for a press, returns the median raw reading while pressed,
+    then waits for the release."""
+    end = time.time() + timeout
+    samples, run = [], 0
+    while time.time() < end:
+        pressed, a, b = dev.touch()
+        if pressed:
+            run += 1
+            if run >= 3:                # skip the first, still settling
+                samples.append((a, b))
+        elif samples:
+            break
+        else:
+            run = 0
+        time.sleep(poll)
+    if len(samples) < 2:
+        return None
+    misses = 0
+    while misses < 5 and time.time() < end + 5:
+        misses = misses + 1 if not dev.touch()[0] else 0
+        time.sleep(poll)
+    return (float(np.median([s[0] for s in samples])),
+            float(np.median([s[1] for s in samples])))
+
+
+def calibrate(dev, path, timeout=30.0, poll=0.02):
+    raw = []
+    for i, (x, y) in enumerate(CAL_POINTS):
+        dev.fill(0, 0, WIDTH, HEIGHT, 0x0000)
+        dev.text(60, 140 if y != 160 else 200,
+                 "TIPPE AUF DAS KREUZ (%d/%d)" % (i + 1, len(CAL_POINTS)), 2, 0xFFFF)
+        _cross(dev, x, y, 0xFFE0)
+        r = wait_tap(dev, timeout, poll)
+        if r is None:
+            raise mh.Mel007Error("no touch at point %d" % (i + 1))
+        log("point %d (%d, %d): raw a=%.0f b=%.0f" % (i + 1, x, y, r[0], r[1]))
+        raw.append(r)
+    cal = Calibration.solve(raw, CAL_POINTS)
+    err = cal.errors(raw, CAL_POINTS)
+    log("fit error: max %.1f px, mean %.1f px" % (max(err), sum(err) / len(err)))
+    cal.save(path, raw=raw, screen=CAL_POINTS, max_error_px=max(err))
+    log("saved %s" % path)
+    return cal, err
+
+
+def cmd_calibrate(args):
+    dev, name = open_display(args.port)
+    try:
+        log("display: %s" % name)
+        cal, err = calibrate(dev, args.calibration)
+        dev.fill(0, 0, WIDTH, HEIGHT, 0x0000)
+        dev.text(20, 10, "FEHLER MAX %.0f PX. MALEN 15 S" % max(err), 2, 0x07E0)
+        f = TouchFilter(cal)
+        end = time.time() + 15
+        while time.time() < end:
+            for kind, x, y in f.feed(*dev.touch()):
+                if kind != "up":
+                    dev.fill(max(0, x - 1), max(0, y - 1), 3, 3, 0xF800)
+            time.sleep(0.02)
+    finally:
+        dev.close()
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="MEL007 display as KlipperScreen screen")
+    p.add_argument("command", choices=("run", "calibrate", "pattern"))
+    p.add_argument("--port", default="/dev/mel007",
+                   help="serial port of the display (USB: /dev/ttyACM0)")
+    p.add_argument("--fbdir", default="/run/mel007", help="Xvfb -fbdir directory")
+    p.add_argument("--display", default=":99", help="X display of Xvfb")
+    p.add_argument("--calibration", default=DEFAULT_CALIBRATION)
+    p.add_argument("--pointer", default="auto",
+                   choices=("auto",) + tuple(POINTERS), help="how touches reach X")
+    p.add_argument("--fps", type=float, default=20.0, help="most updates per second")
+    args = p.parse_args(argv)
+    {"run": cmd_run, "calibrate": cmd_calibrate, "pattern": cmd_pattern}[args.command](args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
