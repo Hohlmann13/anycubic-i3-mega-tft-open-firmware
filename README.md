@@ -115,11 +115,9 @@ The full guide with all commands is in [docs/jailbreak.md](docs/jailbreak.md).
 
 ## Known limitations
 
-* The USB ID is `1209:0001`, the **test PID of pid.codes**. It is not
-  universally unique and is meant for testing only. A dedicated PID
-  (`1209:7007`) has been requested
-  ([pidcodes/pidcodes.github.com#1443](https://github.com/pidcodes/pidcodes.github.com/pull/1443));
-  the firmware will switch to it once it is allocated.
+* USB ID `1209:7007`, allocated by [pid.codes](https://pid.codes/1209/7007/)
+  to this project. Bootloaders built before the switch still use the
+  pid.codes test PID `1209:0001`; the udev rule matches both.
 * The panel's read line is not connected, so the controller ID cannot be
   read back. It accepts standard MIPI DCS commands (see
   [docs/hardware.md](docs/hardware.md)).

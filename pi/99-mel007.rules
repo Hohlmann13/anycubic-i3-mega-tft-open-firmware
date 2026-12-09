@@ -1,3 +1,6 @@
-# MEL007 display with its own firmware on USB (J5): /dev/mel007.
+# MEL007 display with the open firmware on USB (J5): /dev/mel007.
+# 1209:7007 is the pid.codes PID of this project; 1209:0001 (pid.codes test
+# PID) is still matched for bootloaders built before the switch.
 # ID_MM_DEVICE_IGNORE keeps ModemManager from sending AT commands to it.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="7007", ATTRS{product}=="MEL007", SYMLINK+="mel007", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", ATTRS{product}=="MEL007", SYMLINK+="mel007", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"

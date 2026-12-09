@@ -93,7 +93,7 @@ with 5 V.
 ### J5 (USB)
 
 USB 2.0 full speed device. J5 alone powers the whole display. With the
-open firmware: CDC-ACM serial port, `1209:0001`, product string "MEL007".
+open firmware: CDC-ACM serial port, `1209:7007` (pid.codes), product string "MEL007".
 
 ## Panel
 

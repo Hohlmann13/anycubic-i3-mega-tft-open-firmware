@@ -28,7 +28,7 @@ KlipperScreen ──> Xvfb :99 (480×320, 16 bit) ──> /run/mel007/Xvfb_scree
 
 | Link | Port on the Pi | Status |
 |---|---|---|
-| USB on J5 | `/dev/mel007` (udev rule, ID `1209:0001`) | tested on a Pi 3: 109 KB/s (a PC: 173 KB/s), updates over USB |
+| USB on J5 | `/dev/mel007` (udev rule, ID `1209:7007`) | tested on a Pi 3: 109 KB/s (a PC: 173 KB/s), updates over USB |
 | J1 through a USB-serial adapter | `/dev/ttyUSB0` / `/dev/ttyACM0` | tested from a PC (Arduino Uno as bridge): 60 KB/s |
 | J1 on the Pi's UART pins (GPIO 14/15), **no USB** | `/dev/serial0` | prepared, untested |
 

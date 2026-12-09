@@ -10,8 +10,8 @@ Host implementation: [tools/mel007_host.py](../tools/mel007_host.py)
 
 ## Links
 
-* **J5, USB:** CDC-ACM serial port, `1209:0001` (pid.codes test ID,
-  development only). Windows binds it without a driver (COMx), Linux as
+* **J5, USB:** CDC-ACM serial port, `1209:7007` (allocated by pid.codes;
+  older bootloader builds use the test ID `1209:0001`). Windows binds it without a driver (COMx), Linux as
   `/dev/ttyACM0`. The baud rate the host sets is ignored. Needs the
   crystal: USB runs from the 48 MHz PLL.
 * **J1, UART1** (PB4 = RX, PB5 = TX): **1,000,000 baud, 8N1**, no flow

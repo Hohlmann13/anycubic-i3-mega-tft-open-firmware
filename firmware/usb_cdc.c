@@ -12,10 +12,10 @@
 #include "nuc120.h"
 #include "usb_cdc.h"
 
-/* pid.codes test VID/PID: fine for development, not for a product */
+/* VID 0x1209 / PID 0x7007, allocated by pid.codes to this project */
 #ifndef USB_VID
 #define USB_VID         0x1209
-#define USB_PID         0x0001
+#define USB_PID         0x7007
 #endif
 
 #define USBD(o)         REG32(0x40060000 + (o))
