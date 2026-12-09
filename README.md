@@ -102,10 +102,11 @@ The full guide with all commands is in [docs/jailbreak.md](docs/jailbreak.md).
 
 ## Known limitations
 
-* The USB ID is `1209:0001`, the **test PID of pid.codes**. It is meant for
-  development only. A proper PID can be requested free of charge from
-  [pid.codes](https://pid.codes/) for open-source hardware projects; set
-  it with `-DUSB_VID=... -DUSB_PID=...` and update `pi/99-mel007.rules`.
+* The USB ID is `1209:0001`, the **test PID of pid.codes**. It is not
+  universally unique and is meant for testing only. A dedicated PID
+  (`1209:7007`) has been requested
+  ([pidcodes/pidcodes.github.com#1443](https://github.com/pidcodes/pidcodes.github.com/pull/1443));
+  the firmware will switch to it once it is allocated.
 * The panel's read line is not connected, so the controller ID cannot be
   read back. It accepts standard MIPI DCS commands (see
   [docs/hardware.md](docs/hardware.md)).
