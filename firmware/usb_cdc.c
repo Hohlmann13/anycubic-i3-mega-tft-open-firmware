@@ -4,7 +4,8 @@
  *   HW 0  control IN   (EP 0)      HW 3  bulk OUT       (EP 0x02)
  *   HW 1  control OUT  (EP 0)      HW 4  interrupt IN   (EP 0x83, unused)
  *   HW 2  bulk IN      (EP 0x81)
- * USB SRAM: setup packet at 0, then 64 bytes per hardware endpoint.
+ * USB SRAM: setup packet at 0, then 64 bytes per hardware endpoint and,
+ * in the firmware, a second bulk OUT buffer after them.
  *
  * This file may be distributed under the terms of the GNU GPLv3 license.
  */
@@ -95,6 +96,23 @@ volatile uint8_t usb_rx_pending;
 static volatile uint8_t config, tx_busy;
 static uint8_t addr, addr_pending, line_out, rx_last_pid, small[2];
 static uint8_t tx_buf[PKT], tx_len, tx_full;
+
+#ifndef USB_POLLED
+/* Bulk OUT receives into two packet buffers in turn (the second one sits
+ * after the last endpoint's). When the ring has room for the next packet
+ * too, the endpoint is armed on the other buffer before the received one
+ * is copied, so the host does not meet a NAK between packets. This
+ * matters: the Raspberry Pi 3's USB host waits a whole 1 ms frame after
+ * every NAK, which held the link to one packet (64 bytes) per ms. */
+#define RX_ALT          HW_COUNT
+static uint8_t rx_seg = HW_BULK_OUT;    /* buffer the endpoint receives into */
+
+static void rx_use(uint8_t seg)
+{
+    rx_seg = seg;
+    USB_BUFSEG(HW_BULK_OUT) = 8 + PKT * seg;
+}
+#endif
 static const uint8_t *ctl_ptr;
 static uint8_t ctl_left;
 
@@ -132,6 +150,9 @@ static void data_reset(void)
     tx_full = 0;
     usb_rx_pending = 0;
     rx_last_pid = 0;
+#ifndef USB_POLLED
+    rx_use(HW_BULK_OUT);
+#endif
     if (config)
         USB_MXPLD(HW_BULK_OUT) = PKT;   /* ready to receive */
 }
@@ -246,13 +267,30 @@ void usb_rx_kick(void)
     if (!usb_rx_pending)
         return;
     unsigned n = USB_MXPLD(HW_BULK_OUT);    /* received length */
-    if (usb_rx_space() < n)
+    unsigned space = usb_rx_space();
+    if (space < n)
         return;
+#ifdef USB_POLLED
     volatile uint8_t *b = BUF(HW_BULK_OUT);
     for (unsigned i = 0; i < n; i++)
         usb_rx_put(b[i]);
     usb_rx_pending = 0;
     USB_MXPLD(HW_BULK_OUT) = PKT;
+#else
+    /* Callers run with interrupts off (USB interrupt or usb_kick), so the
+     * next packet's event waits until this copy is done. */
+    volatile uint8_t *b = BUF(rx_seg);
+    usb_rx_pending = 0;
+    int early = space >= n + PKT;
+    if (early) {
+        rx_use(rx_seg == HW_BULK_OUT ? RX_ALT : HW_BULK_OUT);
+        USB_MXPLD(HW_BULK_OUT) = PKT;
+    }
+    for (unsigned i = 0; i < n; i++)
+        usb_rx_put(b[i]);
+    if (!early)
+        USB_MXPLD(HW_BULK_OUT) = PKT;
+#endif
 }
 
 void usb_poll(void)

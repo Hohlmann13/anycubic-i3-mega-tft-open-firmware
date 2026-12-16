@@ -106,6 +106,19 @@ void panel_window(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
     panel_cmd(0x2C);
 }
 
+/* n pixels of one colour: the data lines stay, only WR pulses. */
+void panel_repeat(uint16_t color, uint32_t n)
+{
+    volatile uint32_t *pb = &GPIO_DOUT(PORTB);
+    uint32_t b = BUS_B_IDLE | (color & BUS_B_DATA), lo = b & ~BUS_B_WR;
+
+    GPIO_DOUT(PORTA) = color;
+    while (n--) {
+        *pb = lo;
+        *pb = b;
+    }
+}
+
 void panel_fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                 uint16_t color)
 {

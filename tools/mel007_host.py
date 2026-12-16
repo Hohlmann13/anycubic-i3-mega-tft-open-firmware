@@ -24,7 +24,7 @@ import serial
 SYNC_HOST, SYNC_DEV = 0xA5, 0x5A
 CMD_PING, CMD_FILL, CMD_BLIT, CMD_BLIT_RLE = 0x01, 0x02, 0x03, 0x04
 CMD_TOUCH, CMD_RAW, CMD_BEEP, CMD_TEXT = 0x05, 0x06, 0x07, 0x08
-CMD_BOOTLOADER = 0x09
+CMD_BOOTLOADER, CMD_BLIT_PAL = 0x09, 0x0A
 # bootloader only
 CMD_ERASE, CMD_WRITE, CMD_READ, CMD_RUN = 0x20, 0x21, 0x22, 0x23
 STATUS = {0: "ok", 1: "crc", 2: "unknown command", 3: "bad arguments",
@@ -38,6 +38,7 @@ APROM_SIZE, FLASH_PAGE, WRITE_CHUNK = 0x8000, 512, 256
 READ_CHUNK = 128
 FLAG_XTAL, FLAG_OVERFLOW, FLAG_BOOTLOADER, FLAG_USB = 1, 2, 4, 8
 FLAG_RESCUE = 0x10      # bootloader held by a finger on the screen at power-on
+FLAG_PAL = 0x20         # firmware knows BLIT_PAL (0.3.3 and later)
 
 
 def _crc_table():
@@ -69,6 +70,7 @@ class Mel007Error(Exception):
 
 class Mel007:
     def __init__(self, port, baud=1000000, timeout=3.0, ser=None):
+        self.pal = False                # BLIT_PAL usable; set by ping_raw()
         if ser is not None:             # an open port or a simulator
             self.ser = ser
             return
@@ -116,7 +118,9 @@ class Mel007:
     def ping_raw(self):
         """Returns (version text, flags); works with firmware and bootloader."""
         data = self.request(CMD_PING)
-        return data[:data.index(0)].decode("ascii"), data[-1]
+        flags = data[-1]
+        self.pal = bool(flags & FLAG_PAL) and not flags & FLAG_BOOTLOADER
+        return data[:data.index(0)].decode("ascii"), flags
 
     def ping(self):
         name, flags = self.ping_raw()

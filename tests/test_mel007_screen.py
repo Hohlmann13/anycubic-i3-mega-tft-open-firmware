@@ -154,7 +154,62 @@ class XwdTest(unittest.TestCase):
         self.assertEqual((small[:10, :10].all(), small[10:, :].any()), (True, False))
 
 
+class PalEncodeTest(unittest.TestCase):
+    def check(self, px):
+        data = ms.pal_encode(px)
+        np.testing.assert_array_equal(Mel007Sim._pal_decode(data), px)
+        return data
+
+    def test_round_trip(self):
+        rng = np.random.default_rng(7)
+        for _ in range(200):
+            n = int(rng.integers(1, 3000))
+            ncol = int(rng.integers(1, 400))
+            cols = rng.integers(0, 65536, ncol).astype(np.uint16)
+            lens = rng.choice([1, 1, 1, 2, 5, 64, 65, 66, 300, 8192, 8193, 8194, 20000], n)
+            px = np.repeat(cols[rng.integers(0, ncol, n)], lens)[:int(rng.integers(1, 40000))]
+            self.check(px)
+
+    def test_edges(self):
+        self.check(np.zeros(1, np.uint16))
+        self.check(np.full(W * H, 0x1234, np.uint16))
+        self.check(np.arange(1000, dtype=np.uint16))         # > 128 colours: literals
+        self.assertEqual(ms.pal_encode(np.zeros(0, np.uint16)), b"\x00")
+
+    def test_text_like_is_small(self):
+        rng = np.random.default_rng(8)
+        px = rng.choice(np.arange(16, dtype=np.uint16), 10000)   # single pixels
+        data = self.check(px)
+        self.assertLess(len(data), 10000 + 40)
+        self.assertLess(len(data), len(ms.rle_encode(px)) / 2.5)
+
+
 class BridgeTest(unittest.TestCase):
+    def test_pal_firmware(self):
+        sim, dev = device(pal=True)
+        dev.ping_raw()
+        self.assertTrue(dev.pal)
+        rng = np.random.default_rng(9)
+        src = ms.ArraySource(ms.test_pattern())
+        br = ms.Bridge(dev, src)
+        br.update()
+        np.testing.assert_array_equal(sim.fb, src.picture)
+        for _ in range(20):
+            x, y = rng.integers(0, W - 50), rng.integers(0, H - 30)
+            src.picture = src.picture.copy()
+            src.picture[y:y + rng.integers(1, 30), x:x + rng.integers(1, 50)] = \
+                rng.choice(np.arange(8, dtype=np.uint16) * 999, (1, 1))
+            br.update()
+            np.testing.assert_array_equal(sim.fb, src.picture)
+        self.assertGreater(sim.frames.get(mh.CMD_BLIT_PAL, 0), 0)
+
+    def test_old_firmware_gets_no_pal(self):
+        sim, dev = device()
+        dev.ping_raw()
+        self.assertFalse(dev.pal)
+        ms.Bridge(dev, ms.ArraySource(ms.test_pattern())).update()
+        self.assertEqual(sim.frames.get(mh.CMD_BLIT_PAL, 0), 0)
+
     def test_updates_reach_the_display(self):
         sim, dev = device()
         rng = np.random.default_rng(4)

@@ -22,8 +22,9 @@ class Mel007Sim:
     """Fake serial port with a display behind it."""
 
     def __init__(self, fw_name="MEL007-FW 0.3", bl_name="MEL007-BL 0.1",
-                 usb=False, touch_script=None):
+                 usb=False, touch_script=None, pal=False):
         self.fw_name, self.bl_name, self.usb = fw_name, bl_name, usb
+        self.pal = pal                      # firmware knows BLIT_PAL
         self.fb = np.zeros((mh.HEIGHT, mh.WIDTH), np.uint16)
         self.aprom = bytearray(b"\xff" * mh.APROM_SIZE)
         self.bootloader = False
@@ -105,6 +106,11 @@ class Mel007Sim:
         if cmd == mh.CMD_BLIT:
             px = np.frombuffer(data[:len(data) // 2 * 2], "<u2")
             status = ST_OK if len(data) == 2 * w * h else ST_ARGS
+        elif cmd == mh.CMD_BLIT_PAL:
+            px = self._pal_decode(bytes(data))
+            status = ST_OK if px is not None and len(px) == w * h else ST_ARGS
+            if px is None:
+                return status
         else:
             runs = np.frombuffer(data[:len(data) // 3 * 3],
                                  np.dtype([("n", "u1"), ("c", "<u2")]))
@@ -117,6 +123,37 @@ class Mel007Sim:
         win[:n] = px[:n]
         self.fb[y:y + h, x:x + w] = win.reshape(h, w)
         return status
+
+    @staticmethod
+    def _pal_decode(d):
+        """Reference decoder for BLIT_PAL (see docs/protocol.md); None if
+        the stream is malformed."""
+        if not d or d[0] > 128 or len(d) < 1 + 2 * d[0]:
+            return None
+        n = d[0]
+        pal = struct.unpack_from("<%dH" % n, d, 1)
+        i, last, out = 1 + 2 * n, 0, []
+        while i < len(d):
+            b = d[i]
+            if b < 0x80:
+                if b >= n:
+                    return None
+                last = pal[b]
+                out.append(last)
+                i += 1
+            elif b < 0xC0:
+                out += [last] * ((b & 0x3F) + 1)
+                i += 1
+            elif b < 0xE0 and i + 1 < len(d):
+                out += [last] * ((((b & 0x1F) << 8) | d[i + 1]) + 1)
+                i += 2
+            elif b == 0xFF and i + 2 < len(d):
+                last = d[i + 1] | d[i + 2] << 8
+                out.append(last)
+                i += 3
+            else:
+                return None
+        return np.array(out, np.uint16)
 
     def _touch(self):
         s = self.touch_script
@@ -131,10 +168,10 @@ class Mel007Sim:
             return (False, 0, 0)
 
     def _firmware(self, cmd, p):
-        if cmd in (mh.CMD_BLIT, mh.CMD_BLIT_RLE):
+        if cmd in (mh.CMD_BLIT, mh.CMD_BLIT_RLE) or (cmd == mh.CMD_BLIT_PAL and self.pal):
             self._reply(cmd, self._blit(cmd, p))
         elif cmd == mh.CMD_PING:
-            flags = 1 | (8 if self.usb else 0)
+            flags = 1 | (8 if self.usb else 0) | (mh.FLAG_PAL if self.pal else 0)
             self._reply(cmd, ST_OK, self.fw_name.encode() + b"\0" + bytes([flags]))
         elif cmd == mh.CMD_FILL:
             if len(p) != 10:

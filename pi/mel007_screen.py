@@ -189,22 +189,69 @@ def rle_encode(pixels):
     return out.tobytes()
 
 
+PAL_SIZE = 128            # palette entries in BLIT_PAL
+PAL_MAX_REPEAT = 8192     # longest repeat code
+
+
+def pal_encode(pixels):
+    """BLIT_PAL payload after the rectangle for a 1-D uint16 array: the
+    PAL_SIZE colours that start the most runs as palette, each run as its
+    first pixel (1 byte from the palette, else 3 bytes) plus a repeat code
+    for the rest (1 byte up to 64, else 2 bytes)."""
+    n = len(pixels)
+    if n == 0:
+        return b"\x00"
+    starts = np.concatenate(([0], np.flatnonzero(pixels[1:] != pixels[:-1]) + 1))
+    lengths = np.diff(np.concatenate((starts, [n])))
+    # split runs longer than first pixel + longest repeat
+    pieces = (lengths + PAL_MAX_REPEAT) // (PAL_MAX_REPEAT + 1)
+    colors = np.repeat(pixels[starts], pieces)
+    run = np.full(len(colors), PAL_MAX_REPEAT + 1, np.int64)
+    run[np.cumsum(pieces) - 1] = lengths - (PAL_MAX_REPEAT + 1) * (pieces - 1)
+
+    counts = np.bincount(colors, minlength=0x10000)
+    used = np.flatnonzero(counts)
+    pal = used[np.argsort(-counts[used], kind="stable")][:PAL_SIZE]
+    index = np.full(0x10000, -1, np.int16)
+    index[pal] = np.arange(len(pal))
+    idx = index[colors]
+    rep = run - 1
+    head = np.where(idx >= 0, 1, 3)
+    tail = np.where(rep == 0, 0, np.where(rep <= 64, 1, 2))
+    off = np.concatenate(([0], np.cumsum(head + tail)[:-1]))
+    out = np.zeros(int((head + tail).sum()), np.uint8)
+    lit = idx < 0
+    out[off[~lit]] = idx[~lit]
+    out[off[lit]] = 0xFF
+    out[off[lit] + 1] = colors[lit] & 0xFF
+    out[off[lit] + 2] = colors[lit] >> 8
+    t = off + head
+    short = tail == 1
+    out[t[short]] = 0x80 | (rep[short] - 1)
+    long_ = tail == 2
+    out[t[long_]] = 0xC0 | ((rep[long_] - 1) >> 8)
+    out[t[long_] + 1] = (rep[long_] - 1) & 0xFF
+    return bytes([len(pal)]) + pal.astype("<u2").tobytes() + out.tobytes()
+
+
 def send_rect(dev, frame, x, y, w, h, between=None):
     """Sends one rectangle of frame; returns the bytes sent. Splits it into
-    row blocks that fit into one protocol frame."""
+    row blocks that fit into one protocol frame and sends each in the
+    shortest encoding the display knows (BLIT_PAL needs firmware 0.3.3)."""
     sent = 0
     rows_per = max(1, (mh.MAX_PAYLOAD - 8) // (2 * w))
+    use_pal = getattr(dev, "pal", False)
     for r0 in range(y, y + h, rows_per):
         n = min(rows_per, y + h - r0)
         flat = np.ascontiguousarray(frame[r0:r0 + n, x:x + w]).reshape(-1)
         head = struct.pack("<4H", x, r0, w, n)
-        rle = rle_encode(flat)
-        if len(rle) < 2 * flat.size:
-            dev.request(mh.CMD_BLIT_RLE, head + rle)
-            sent += len(rle) + 8
-        else:
-            dev.request(mh.CMD_BLIT, head + flat.astype("<u2").tobytes())
-            sent += 2 * flat.size + 8
+        # BLIT_PAL beats BLIT_RLE on all but contrived pictures
+        cmd, data = ((mh.CMD_BLIT_PAL, pal_encode(flat)) if use_pal
+                     else (mh.CMD_BLIT_RLE, rle_encode(flat)))
+        if len(data) >= 2 * flat.size:
+            cmd, data = mh.CMD_BLIT, flat.astype("<u2").tobytes()
+        dev.request(cmd, head + data)
+        sent += len(data) + 8
         if between:
             between()
     return sent
@@ -474,7 +521,8 @@ def cmd_run(args):
         dev = fb = None
         try:
             dev, name = open_display(args.port)
-            log("display: %s on %s" % (name, args.port))
+            log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
+                                         " (no BLIT_PAL: update to 0.3.3+ for faster pages)"))
             fb = XwdFramebuffer(fb_path)
             log("framebuffer: %s, %dx%d, %d bpp" % (fb_path, fb.width, fb.height, fb.bpp))
             pointer = make_pointer(args.pointer, args.display)
@@ -540,7 +588,7 @@ def cmd_pattern(args):
         log("noise (worst case, raw): %d bytes in %.2f s (%.0f kB/s)"
             % (n, dt, n / dt / 1000))
         send_rect(dev, img, 0, 0, WIDTH, HEIGHT)
-        dev.text(10, 10, "MEL007 TESTBILD", 3, 0xFFFF, 0x001F)
+        dev.text(10, 10, "MEL007 TEST PATTERN", 3, 0xFFFF, 0x001F)
     finally:
         dev.close()
 

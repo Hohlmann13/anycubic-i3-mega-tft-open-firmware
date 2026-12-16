@@ -51,10 +51,10 @@ differ; please report what you find.
 | Panel (480×320, RGB565, 16-bit bus) | tested |
 | Touch with calibration | tested, about 5 px mean error |
 | Buzzer, cold start from USB power alone | tested |
-| USB serial port (J5) | tested on Windows: about 173 KB/s, no driver needed |
+| USB serial port (J5) | tested on Windows (about 173 KB/s) and a Raspberry Pi 3 (about 109 KB/s), no driver needed |
 | UART on J1, 1 Mbaud | tested through a USB-serial bridge: about 60 KB/s |
 | Bootloader: update over USB and J1, rescue mode, recovery after an interrupted update | tested |
-| Screen bridge for KlipperScreen | tested against the real display from a PC; **not yet run on a Raspberry Pi** |
+| Screen bridge for KlipperScreen | tested on a Raspberry Pi 3 over USB: about 0.18 s per full page with firmware 0.3.3 |
 | Offline tests (bridge, host tool, simulated display) | `python -m unittest discover -s tests` |
 
 ## What you need

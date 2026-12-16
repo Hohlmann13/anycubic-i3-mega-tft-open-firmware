@@ -6,9 +6,12 @@ invisible X display; a small service sends every change to the panel and
 turns touches into mouse clicks.
 
 > [!NOTE]
-> The bridge has been tested against the real display from a PC (over USB
-> and J1) and offline against a simulated display. **It has not yet run on
-> an actual Raspberry Pi.** Reports are welcome.
+> Runs on a Raspberry Pi 3 (Debian 13 "trixie", KlipperScreen with the X11
+> backend) over USB: KlipperScreen shows up, touch works, a full page takes
+> about 0.18 s with firmware 0.3.3. Use 0.3.3 or later on a Pi: up to
+> 0.3.2 the same page took about 0.5 s (see
+> [protocol.md](protocol.md#measurements)). J1 on the Pi's own UART is
+> still untested; reports are welcome.
 
 ```
 KlipperScreen ──> Xvfb :99 (480×320, 16 bit) ──> /run/mel007/Xvfb_screen0
@@ -23,24 +26,34 @@ KlipperScreen ──> Xvfb :99 (480×320, 16 bit) ──> /run/mel007/Xvfb_scree
 
 | Link | Port on the Pi | Status |
 |---|---|---|
-| USB on J5 | `/dev/mel007` (udev rule, ID `1209:0001`) | tested from a PC: 173 KB/s, updates over USB |
+| USB on J5 | `/dev/mel007` (udev rule, ID `1209:0001`) | tested on a Pi 3: 109 KB/s (a PC: 173 KB/s), updates over USB |
 | J1 through a USB-serial adapter | `/dev/ttyUSB0` / `/dev/ttyACM0` | tested from a PC (Arduino Uno as bridge): 60 KB/s |
 | J1 on the Pi's UART pins (GPIO 14/15), **no USB** | `/dev/serial0` | prepared, untested |
 
 Measured on the real display (details in [protocol.md](protocol.md)):
 
-| | J1 (Uno bridge) | USB |
-|---|---|---|
-| Changed label 100 × 30 | 45 ms | 12 ms |
-| Page change, flat UI | 114 ms | 76 ms |
-| Full test pattern | 0.73 s | 0.29 s |
-| Touch query | 4 ms | 0.5 ms |
+| | J1 (Uno bridge, PC) | USB (PC) | USB (Pi 3, 0.3.3) |
+|---|---|---|---|
+| Changed label 100 × 30 | 45 ms | 12 ms | |
+| Page change, flat UI | 114 ms | 76 ms | |
+| Full KlipperScreen page | | | 0.18 s |
+| Full test pattern | 0.73 s | 0.29 s | |
+| Touch query | 4 ms | 0.5 ms | 1.1 ms |
+
+A page still builds up visibly from top to bottom: the panel has no
+second frame buffer, so the new picture appears as it arrives.
 
 USB is the fastest link and also powers the display: one cable is enough.
 
 ## Installation on the Pi
 
-1. Install KlipperScreen as usual (for example with KIAUH).
+1. Install KlipperScreen as usual (for example with KIAUH). Without KIAUH,
+   from a clone of KlipperScreen, as the Klipper user (asks for sudo):
+   ```
+   BACKEND=X NETWORK=n SERVICE=Y START=0 ./KlipperScreen/scripts/KlipperScreen-install.sh
+   ```
+   (X11 backend, no NetworkManager, service not started yet.) Its warning
+   that no screen was found does not matter: the bridge provides one.
 2. Clone this repository on the Pi, then:
    ```
    ./pi/install_mel007.sh              # USB (J5)

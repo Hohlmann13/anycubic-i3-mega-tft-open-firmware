@@ -57,10 +57,29 @@ Status: 0 = ok, 1 = bad CRC, 2 = unknown command, 3 = bad arguments,
 | 0x07 | BEEP | duration ms (2), frequency Hz (2) | – |
 | 0x08 | TEXT | x, y (2 each), scale (1), foreground, background (2 each), text (ASCII, at most 51 characters) | x after the last character (2) |
 | 0x09 | BOOTLOADER | – | – (then restart into the bootloader) |
+| 0x0A | BLIT_PAL | x, y, w, h (2 each), palette size n (1, at most 128), n colours (2 each), then codes (below); firmware 0.3.3 and later | – |
 
 PING flags: bit 0 = crystal running, bit 1 = receive buffer overflowed,
 bit 2 = the bootloader is answering, bit 3 = a USB host has configured the
-device, bit 4 = bootloader in rescue mode (finger at power-on).
+device, bit 4 = bootloader in rescue mode (finger at power-on), bit 5 =
+the firmware knows BLIT_PAL.
+
+BLIT_PAL codes, written one after the other until the payload ends; they
+must produce exactly w·h pixels:
+
+| Code | Meaning |
+|---|---|
+| 0x00–0x7F | one pixel of palette colour i |
+| 0x80–0xBF | the last colour again, (code & 0x3F) + 1 times (1–64) |
+| 0xC0–0xDF, b | the last colour again, ((code & 0x1F) << 8 \| b) + 1 times (1–8192) |
+| 0xFF, lo, hi | one pixel of this colour |
+| 0xE0–0xFE | invalid (status 3) |
+
+Anti-aliased text consists mostly of single pixels in a few colours: one
+byte each here, three with BLIT_RLE. A KlipperScreen page takes about
+14 KB instead of 29 KB. `pal_encode()` in `pi/mel007_screen.py` builds the
+palette from the colours that start the most runs; `mel007_sim.py` holds a
+reference decoder.
 
 * Coordinates: 480 × 320 landscape, (0,0) top left. Rectangles that cross
   the edge are rejected with status 3.
@@ -118,6 +137,23 @@ Variants:
   progress bar that fills green while writing.
 
 ## Measurements
+
+Firmware 0.3.3 over USB on a Raspberry Pi 3 (Debian 13, dwc2 driver; the
+display sits behind the Pi's internal USB hub):
+
+| Operation | Time |
+|---|---|
+| PING or TOUCH, round trip | 1.1 ms |
+| Payload throughput, any command | 109 KB/s |
+| FILL whole screen | 43 ms |
+| Full KlipperScreen page (BLIT_PAL, 14 KB, including encoding on the Pi) | 179 ms |
+| Noise 480 × 320 (raw, 307 KB) | 2.8 s |
+
+The Pi 3's USB host waits a whole 1 ms frame after each NAK. Up to 0.3.2
+the firmware re-armed the bulk OUT endpoint only after copying a packet
+into its ring, so the Pi met a NAK after almost every packet: 57 KB/s and
+514 ms for the same page with BLIT_RLE. Since 0.3.3 the endpoint switches
+between two packet buffers and is armed again before the copy.
 
 Firmware 0.3 over USB (J5 directly on a Windows PC):
 

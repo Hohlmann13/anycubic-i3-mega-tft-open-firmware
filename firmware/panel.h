@@ -29,6 +29,7 @@ void panel_cmd(uint8_t c);
 void panel_data(uint16_t d);
 void panel_window(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
 void panel_end(void);
+void panel_repeat(uint16_t color, uint32_t n);   /* inside a window */
 void panel_fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                 uint16_t color);
 uint16_t panel_text(uint16_t x, uint16_t y, const char *s, uint8_t scale,
