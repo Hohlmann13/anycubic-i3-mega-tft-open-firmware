@@ -5,6 +5,8 @@ a small USB screen. On the Raspberry Pi, KlipperScreen draws into an
 invisible X display; a small service sends every change to the panel and
 turns touches into mouse clicks.
 
+![KlipperScreen on the MEL007 display, driven by a Raspberry Pi 3 over USB](images/klipperscreen.jpg)
+
 > [!NOTE]
 > Runs on a Raspberry Pi 3 (Debian 13 "trixie", KlipperScreen with the X11
 > backend) over USB: KlipperScreen shows up, touch works, a full page takes

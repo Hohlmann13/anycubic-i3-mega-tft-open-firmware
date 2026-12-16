@@ -13,6 +13,11 @@ KlipperScreen, USB display.
 
 ![The Anycubic i3 Mega TFT (MEL007) running the open firmware 0.3.2](docs/images/start_screen.jpg)
 
+The same display as KlipperScreen screen on a Raspberry Pi 3, connected by
+one USB cable ([docs/klipperscreen.md](docs/klipperscreen.md)):
+
+![KlipperScreen on the MEL007 display, driven by a Raspberry Pi 3 over USB](docs/images/klipperscreen.jpg)
+
 > [!WARNING]
 > On the boards examined so far the NUC120 is **read-protected**. The only
 > way in is a **full chip erase**, which **permanently deletes the Anycubic
