@@ -125,6 +125,32 @@ class XwdFramebuffer:
         return to_rgb565(r, g, b)
 
 
+ROTATIONS = (0, 90, 180, 270)
+
+
+def rotate_frame(frame, rotate):
+    """The X picture as the panel shows it: turned by rotate degrees
+    clockwise. With 90 or 270 the X screen is portrait (320x480)."""
+    return np.rot90(frame, -(rotate // 90)) if rotate else frame
+
+
+def rotate_point(rotate, x, y):
+    """A panel position (480x320) as position on the X screen, the inverse
+    of rotate_frame()."""
+    if rotate == 90:
+        return y, WIDTH - 1 - x
+    if rotate == 180:
+        return WIDTH - 1 - x, HEIGHT - 1 - y
+    if rotate == 270:
+        return HEIGHT - 1 - y, x
+    return x, y
+
+
+def x_size(rotate):
+    """(width, height) the X screen needs for a rotation."""
+    return (HEIGHT, WIDTH) if rotate in (90, 270) else (WIDTH, HEIGHT)
+
+
 def fit(frame):
     """Crops or pads a picture to 480x320."""
     if frame.shape == (HEIGHT, WIDTH):
@@ -433,8 +459,9 @@ def make_pointer(kind, display):
 
 class Bridge:
     def __init__(self, dev, source, touch_filter=None, pointer=None,
-                 max_fps=20.0, band=16, touch_interval=0.02):
+                 max_fps=20.0, band=16, touch_interval=0.02, rotate=0):
         self.dev, self.source = dev, source
+        self.rotate = rotate
         self.touch_filter, self.pointer = touch_filter, pointer
         self.period = 1.0 / max_fps
         self.band = band
@@ -446,7 +473,7 @@ class Bridge:
 
     def update(self):
         """Sends what changed since the last call; returns the rectangles."""
-        cur = fit(self.source.frame())
+        cur = fit(rotate_frame(self.source.frame(), self.rotate))
         rects = dirty_rects(self.shown, cur, self.band)
         if rects:
             shown, self.shown = self.shown, None    # unknown while sending
@@ -470,9 +497,9 @@ class Bridge:
             return
         self.last_touch = now
         pressed, a, b = self.dev.touch()
-        for ev in self.touch_filter.feed(pressed, a, b):
+        for kind, x, y in self.touch_filter.feed(pressed, a, b):
             if self.pointer is not None:
-                self.pointer.event(*ev)
+                self.pointer.event(kind, *rotate_point(self.rotate, x, y))
 
     def loop(self, should_stop=lambda: False):
         while not should_stop():
@@ -524,9 +551,14 @@ def cmd_run(args):
             log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
                                          " (no BLIT_PAL: update to 0.3.3+ for faster pages)"))
             fb = XwdFramebuffer(fb_path)
-            log("framebuffer: %s, %dx%d, %d bpp" % (fb_path, fb.width, fb.height, fb.bpp))
+            log("framebuffer: %s, %dx%d, %d bpp, rotation %d" % (
+                fb_path, fb.width, fb.height, fb.bpp, args.rotate))
+            if (fb.width, fb.height) != x_size(args.rotate):
+                log("warning: rotation %d needs an X screen of %dx%d "
+                    "(MEL007_SIZE in /etc/default/mel007)" % ((args.rotate,) + x_size(args.rotate)))
             pointer = make_pointer(args.pointer, args.display)
-            bridge = Bridge(dev, fb, TouchFilter(cal), pointer, max_fps=args.fps)
+            bridge = Bridge(dev, fb, TouchFilter(cal), pointer, max_fps=args.fps,
+                            rotate=args.rotate)
             last_error = None
             bridge.loop(should_stop=fb.replaced)
             log("Xvfb restarted, reopening")
@@ -676,6 +708,9 @@ def main(argv=None):
     p.add_argument("--pointer", default="auto",
                    choices=("auto",) + tuple(POINTERS), help="how touches reach X")
     p.add_argument("--fps", type=float, default=20.0, help="most updates per second")
+    p.add_argument("--rotate", type=int, choices=ROTATIONS, default=0,
+                   help="turn the picture clockwise by this many degrees; 90 "
+                        "and 270 need a portrait X screen (320x480)")
     args = p.parse_args(argv)
     {"run": cmd_run, "calibrate": cmd_calibrate, "pattern": cmd_pattern}[args.command](args)
     return 0

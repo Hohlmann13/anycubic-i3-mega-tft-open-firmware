@@ -154,6 +154,38 @@ class XwdTest(unittest.TestCase):
         self.assertEqual((small[:10, :10].all(), small[10:, :].any()), (True, False))
 
 
+class RotateTest(unittest.TestCase):
+    def test_point_matches_frame(self):
+        rng = np.random.default_rng(10)
+        for rot in ms.ROTATIONS:
+            xw, xh = ms.x_size(rot)
+            screen = np.arange(xw * xh, dtype=np.uint32).reshape(xh, xw)
+            panel = ms.rotate_frame(screen, rot)
+            self.assertEqual(panel.shape, (H, W))
+            for x, y in [(0, 0), (W - 1, H - 1), (W - 1, 0), (0, H - 1)] + \
+                    [tuple(int(v) for v in rng.integers(0, (W, H))) for _ in range(50)]:
+                sx, sy = ms.rotate_point(rot, x, y)
+                self.assertTrue(0 <= sx < xw and 0 <= sy < xh)
+                self.assertEqual(screen[sy, sx], panel[y, x], (rot, x, y))
+
+    def test_bridge_rotated(self):
+        for rot in (90, 270):
+            sim, dev = device(pal=True)
+            dev.ping_raw()
+            pic = np.random.default_rng(rot).integers(0, 8, (W, H)).astype(np.uint16) * 4000
+            src = ms.ArraySource(pic)                       # portrait 320x480
+            samples = [(True, 2048, 2048)] * 4 + [(False, 0, 0)] * 3
+            sim.touch_script = iter(samples)
+            ptr = ms.NoPointer()
+            br = ms.Bridge(dev, src, ms.TouchFilter(ms.Calibration()), ptr, rotate=rot)
+            br.update()
+            np.testing.assert_array_equal(sim.fb, ms.rotate_frame(pic, rot))
+            for _ in samples:
+                br.poll_touch(force=True)
+            panel = ms.Calibration().apply(2048, 2048)
+            self.assertEqual(ptr.events[0], ("down",) + ms.rotate_point(rot, *panel))
+
+
 class PalEncodeTest(unittest.TestCase):
     def check(self, px):
         data = ms.pal_encode(px)
