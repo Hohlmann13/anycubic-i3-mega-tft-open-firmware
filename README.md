@@ -63,7 +63,8 @@ differ; please report what you find.
 | Portrait mode (KlipperScreen's vertical layout) | tested on a Raspberry Pi 3 (`install_mel007.sh --rotate 90/270`) |
 | Offline tests (bridge, host tool, simulated display) | `python -m unittest discover -s tests` |
 
-Changes per version: [CHANGELOG.md](CHANGELOG.md).
+Changes per version: [CHANGELOG.md](CHANGELOG.md). What is planned up to
+1.0.0: [ROADMAP.md](ROADMAP.md).
 
 ## What you need
 
