@@ -4,6 +4,15 @@ Versions follow [semantic versioning](https://semver.org/). Development
 happens on `develop` (Gitflow); `main` holds the released versions, each
 tagged `vX.Y.Z` with binaries on the GitHub releases page.
 
+## 0.4.1
+
+Docs only; firmware, bootloaders and bridge are the same as 0.4.0 (the
+display still reports `MEL007-FW 0.4.0`).
+
+* README: photos of KlipperScreen in landscape and portrait side by side.
+* New [ROADMAP.md](ROADMAP.md): the plan up to 1.0.0 (buzzer from
+  Klipper, robustness, own USB ID, test campaign).
+
 ## 0.4.0
 
 * **Portrait mode:** `./pi/install_mel007.sh --rotate 90` (or 270) runs
