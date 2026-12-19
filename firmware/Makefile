@@ -3,7 +3,7 @@
 # use build.ps1.
 #
 #   make                                 all images into build/
-#   make VERSION="MEL007-FW 0.3.2-dev"   stamp another version string
+#   make VERSION="MEL007-FW 0.4.1-dev"   stamp another version string
 #   make CROSS=/opt/arm/bin/arm-none-eabi-
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
