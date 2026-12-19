@@ -14,9 +14,13 @@ KlipperScreen, USB display.
 ![The Anycubic i3 Mega TFT (MEL007) running the open firmware 0.3.2](docs/images/start_screen.jpg)
 
 The same display as KlipperScreen screen on a Raspberry Pi 3, connected by
-one USB cable ([docs/klipperscreen.md](docs/klipperscreen.md)):
+one USB cable, in landscape or portrait
+([docs/klipperscreen.md](docs/klipperscreen.md)):
 
-![KlipperScreen on the MEL007 display, driven by a Raspberry Pi 3 over USB](docs/images/klipperscreen.jpg)
+<p>
+  <img src="docs/images/klipperscreen.jpg" alt="KlipperScreen in landscape on the MEL007 display, driven by a Raspberry Pi 3 over USB" height="300">
+  <img src="docs/images/klipperscreen_portrait.jpg" alt="KlipperScreen in portrait on the MEL007 display, in a printed mount on the printer frame" height="300">
+</p>
 
 > [!WARNING]
 > On the boards examined so far the NUC120 is **read-protected**. The only
@@ -63,7 +67,8 @@ differ; please report what you find.
 | Portrait mode (KlipperScreen's vertical layout) | tested on a Raspberry Pi 3 (`install_mel007.sh --rotate 90/270`) |
 | Offline tests (bridge, host tool, simulated display) | `python -m unittest discover -s tests` |
 
-Changes per version: [CHANGELOG.md](CHANGELOG.md).
+Changes per version: [CHANGELOG.md](CHANGELOG.md). What is planned up to
+1.0.0: [ROADMAP.md](ROADMAP.md).
 
 ## What you need
 
