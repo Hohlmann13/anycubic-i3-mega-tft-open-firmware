@@ -114,6 +114,26 @@ With "bootloader first" the bootloader listens on J1 for 300 ms after
 power-on. If a stray byte arrives then, it stays in the bootloader; the
 bridge notices and starts the firmware.
 
+## Portrait
+
+```
+./pi/install_mel007.sh --rotate 90     # or 270 for the other way round
+./pi/install_mel007.sh --rotate 0      # back to landscape
+```
+
+The X screen becomes 320 × 480, KlipperScreen switches to its vertical
+layout by itself, and the bridge turns the picture and the touch
+positions. Choose 90 or 270 so that the picture is upright the way the
+display is mounted; 180 turns landscape upside down. No firmware change,
+and the touch calibration stays valid (it works in panel coordinates).
+The setting lives in `/etc/default/mel007` (`MEL007_ROTATE` and
+`MEL007_SIZE`).
+
+320 pixels are narrow for KlipperScreen: buttons get small and long
+names are cut off sooner, so landscape remains the better choice unless
+the mounting calls for portrait. Pages build up from one side instead of
+from the top, since the panel still writes its own rows.
+
 ## Touch calibration
 
 Without a calibration file the bridge uses values measured on one display

@@ -2,14 +2,16 @@
 # /run/mel007/Xvfb_screen0, where mel007-screen.service reads it.
 # Depth 16 = RGB565, the display's own format.
 [Unit]
-Description=Virtual X screen (480x320) for the MEL007 display
+Description=Virtual X screen (480x320, or 320x480 when rotated) for the MEL007 display
 Before=KlipperScreen.service mel007-screen.service
 
 [Service]
 Type=simple
 User=@USER@
 RuntimeDirectory=mel007
-ExecStart=/usr/bin/Xvfb :99 -screen 0 480x320x16 -fbdir /run/mel007 -nolisten tcp -nocursor
+Environment=MEL007_SIZE=480x320
+EnvironmentFile=-/etc/default/mel007
+ExecStart=/usr/bin/Xvfb :99 -screen 0 ${MEL007_SIZE}x16 -fbdir /run/mel007 -nolisten tcp -nocursor
 Restart=always
 RestartSec=1
 
