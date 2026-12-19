@@ -59,8 +59,11 @@ differ; please report what you find.
 | USB serial port (J5) | tested on Windows (about 173 KB/s) and a Raspberry Pi 3 (about 109 KB/s), no driver needed |
 | UART on J1, 1 Mbaud | tested through a USB-serial bridge: about 60 KB/s |
 | Bootloader: update over USB and J1, rescue mode, recovery after an interrupted update | tested |
-| Screen bridge for KlipperScreen | tested on a Raspberry Pi 3 over USB: about 0.18 s per full page with firmware 0.3.3 |
+| Screen bridge for KlipperScreen | tested on a Raspberry Pi 3 over USB: about 0.18 s per full page with firmware 0.3.3 or later |
+| Portrait mode (KlipperScreen's vertical layout) | tested on a Raspberry Pi 3 (`install_mel007.sh --rotate 90/270`) |
 | Offline tests (bridge, host tool, simulated display) | `python -m unittest discover -s tests` |
+
+Changes per version: [CHANGELOG.md](CHANGELOG.md).
 
 ## What you need
 
