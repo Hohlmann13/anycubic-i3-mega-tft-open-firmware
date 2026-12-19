@@ -121,6 +121,8 @@ bridge notices and starts the firmware.
 ./pi/install_mel007.sh --rotate 0      # back to landscape
 ```
 
+<img src="images/klipperscreen_portrait.jpg" alt="KlipperScreen in portrait on the MEL007 display, in a printed mount on the printer frame" width="320">
+
 The X screen becomes 320 × 480, KlipperScreen switches to its vertical
 layout by itself, and the bridge turns the picture and the touch
 positions. Choose 90 or 270 so that the picture is upright the way the
