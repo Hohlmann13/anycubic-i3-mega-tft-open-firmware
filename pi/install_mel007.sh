@@ -41,6 +41,41 @@ UNITS="$ETC/systemd/system"
 DROPIN="$UNITS/KlipperScreen.service.d/mel007.conf"
 RULE="$ETC/udev/rules.d/99-mel007.rules"
 DEFAULTS="$ETC/default/mel007"
+PACKAGES=(xvfb python3-numpy python3-serial python3-xlib xdotool)
+
+uninstall() {
+    # Whatever is missing already must not keep the rest from going, so
+    # nothing here relies on the units still being there.
+    sudo systemctl stop mel007-screen.service mel007-xvfb.service 2>/dev/null || true
+    for unit in mel007-screen.service mel007-xvfb.service; do
+        sudo rm -f "$UNITS/$unit" "$UNITS/multi-user.target.wants/$unit"
+    done
+    sudo rm -f "$DROPIN" "$RULE"
+    # the folder may hold drop-ins of others
+    sudo rmdir "$(dirname "$DROPIN")" 2>/dev/null || true
+    sudo systemctl daemon-reload
+    sudo systemctl reset-failed mel007-screen.service mel007-xvfb.service 2>/dev/null || true
+    # takes /dev/mel007 away; if it fails, unplugging the display does it
+    sudo udevadm control --reload-rules || true
+    sudo udevadm trigger --subsystem-match=tty || true
+    if sudo systemctl restart KlipperScreen.service; then
+        echo "Removed. KlipperScreen runs on its own X server again."
+    else
+        echo "Removed, but KlipperScreen.service did not start."
+    fi
+    cat <<EOF
+
+Still there, because other programs may need it or you may come back:
+  Settings:     sudo rm /etc/default/mel007
+  Calibration:  rm -r ~/.config/mel007
+  Packages:     sudo apt-get remove ${PACKAGES[*]}
+                (look at what apt would remove with them)
+  Group:        sudo gpasswd -d $ME dialout
+                (not if Klipper runs as $ME: it needs the printer's port)
+  Moonraker:    if you added them, the section [update_manager mel007-screen]
+                in moonraker.conf and the line mel007-screen in moonraker.asvc
+EOF
+}
 
 PORT=""
 ROTATE=""
@@ -73,13 +108,13 @@ esac
 
 [ "$(id -u)" != 0 ] || fail "Run this as the user of KlipperScreen, not as root;" \
     "it calls sudo where it needs it."
+# set -e ends the script at the first error; say what that leaves behind
+LEFT=""
+trap '[ $? = 0 ] || [ -z "$LEFT" ] || printf "\n%s\n" "Not finished. $LEFT" >&2' EXIT
 if [ $UNINSTALL = 1 ]; then
-    sudo systemctl disable --now mel007-screen.service mel007-xvfb.service || true
-    sudo rm -f "$UNITS/mel007-screen.service" "$UNITS/mel007-xvfb.service" "$DROPIN" "$RULE"
-    sudo systemctl daemon-reload
-    sudo udevadm control --reload-rules
-    sudo systemctl restart KlipperScreen.service || true
-    echo "Removed. KlipperScreen runs on its own X server again."
+    sudo true       # ask for the password before the first step
+    LEFT="KlipperScreen may be stopped. Run this again."
+    uninstall
     exit 0
 fi
 
@@ -90,7 +125,7 @@ fi
 
 echo "== packages"
 sudo apt-get update
-sudo apt-get install -y xvfb python3-numpy python3-serial python3-xlib xdotool
+sudo apt-get install -y "${PACKAGES[@]}"
 
 echo "== systemd units"
 fill() {    # TEMPLATE TARGET

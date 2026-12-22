@@ -208,5 +208,55 @@ class InstallTest(ScriptTest):
                                            "MEL007_ARGS": '"--fps 15"'})
 
 
+class UninstallTest(ScriptTest):
+    def uninstall(self, **env):
+        code, out, err = self.script("install_mel007.sh", "--uninstall", **env)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("Removed", out)
+        return out
+
+    def test_removes_everything(self):
+        self.script("install_mel007.sh", "/dev/serial0")
+        settings = self.read("default/mel007")
+        for unit in ("mel007-xvfb.service", "mel007-screen.service"):   # systemctl enable
+            self.write("etc/" + UNITS + "multi-user.target.wants/" + unit, "")
+        out = self.uninstall()
+        self.assertEqual(self.files(), {"default/mel007": settings})
+        self.assertFalse(os.path.exists(os.path.join(self.etc, os.path.dirname(DROPIN))))
+        self.assertEqual(self.calls, [
+            "sudo systemctl stop mel007-screen.service mel007-xvfb.service",
+            "sudo systemctl daemon-reload",
+            "sudo systemctl reset-failed mel007-screen.service mel007-xvfb.service",
+            "sudo udevadm control --reload-rules",
+            "sudo udevadm trigger --subsystem-match=tty",
+            "sudo systemctl restart KlipperScreen.service"])
+        for left in ("sudo rm /etc/default/mel007", "~/.config/mel007", "apt-get remove xvfb",
+                     "gpasswd -d pi dialout", "[update_manager mel007-screen]"):
+            self.assertIn(left, out)
+        self.uninstall(FAILS="systemctl *mel007*")      # again: systemd knows no such units
+
+    def test_only_some_parts_left(self):
+        other = UNITS + "KlipperScreen.service.d/other.conf"
+        self.write("etc/" + other, "[Service]\n")
+        self.write("etc/" + DROPIN, "")
+        self.write("etc/" + UNITS + "multi-user.target.wants/mel007-screen.service", "")
+        self.uninstall(FAILS="systemctl *mel007*")
+        self.assertEqual(set(self.files()), {other})
+
+    def test_klipperscreen_is_gone_too(self):
+        out = self.uninstall(FAILS="systemctl restart *")
+        self.assertIn("KlipperScreen.service did not start", out)
+
+    def test_a_step_fails(self):
+        # without udev only the name /dev/mel007 stays until the next unplugging
+        self.uninstall(FAILS="udevadm *")
+        self.assertEqual(self.calls[-1], "sudo systemctl restart KlipperScreen.service")
+        # while systemd has the old settings, a restart would not help
+        code, out, err = self.script("install_mel007.sh", "--uninstall",
+                                     FAILS="systemctl daemon-reload")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("KlipperScreen may be stopped. Run this again.", err)
+
+
 if __name__ == "__main__":
     unittest.main()
