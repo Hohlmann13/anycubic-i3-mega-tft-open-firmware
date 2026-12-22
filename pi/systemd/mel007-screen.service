@@ -4,15 +4,21 @@
 Description=MEL007 display as KlipperScreen screen
 Requires=mel007-xvfb.service
 After=mel007-xvfb.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=@USER@
 Environment=MEL007_PORT=/dev/mel007 MEL007_ROTATE=0 MEL007_ARGS=
 EnvironmentFile=-/etc/default/mel007
-ExecStart=/usr/bin/python3 -u @SRC@/mel007_screen.py run --port ${MEL007_PORT} --fbdir /run/mel007 --display :99 --rotate ${MEL007_ROTATE} $MEL007_ARGS
+ExecStart=/usr/bin/python3 -u "@SRC@/mel007_screen.py" run --port ${MEL007_PORT} --fbdir /run/mel007 --display :99 --rotate ${MEL007_ROTATE} $MEL007_ARGS
 Restart=always
-RestartSec=2
+# The bridge waits for a missing display by itself. It only ends for
+# reasons that stay, such as a wrong option in MEL007_ARGS.
+RestartSec=5
+# It stops at once. Only if the display hangs, letting go of the port can
+# take about 15 s.
+TimeoutStopSec=20
 
 [Install]
 WantedBy=multi-user.target
