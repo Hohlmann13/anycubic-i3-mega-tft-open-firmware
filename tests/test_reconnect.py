@@ -1,0 +1,297 @@
+# What happens when the display hangs, restarts or gets unplugged: offline
+# tests with a simulated serial port and a simulated clock, so nothing here
+# waits for real. No hardware, no X server.
+#
+#   python -m unittest discover -s tests -v
+import importlib.util
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+import serial
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _d in ("tools", "pi", "tests"):
+    sys.path.insert(0, os.path.join(ROOT, _d))
+
+import mel007_host as mh        # noqa: E402
+import mel007_screen as ms      # noqa: E402
+import test_mel007_screen as base  # noqa: E402
+from mel007_sim import Mel007Sim  # noqa: E402
+
+W, H = mh.WIDTH, mh.HEIGHT
+
+
+class TermiosError(Exception):
+    """termios.error: like the real one no OSError. Windows has none."""
+
+
+class EventClock(base.FakeClock):
+    """A clock on which things happen while the program waits."""
+
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    def after(self, seconds, what):
+        self.events.append((self.now + seconds, len(self.events), what))
+        self.events.sort(key=lambda e: e[:2])
+
+    def sleep(self, seconds):
+        end = self.now + seconds
+        while self.events and self.events[0][0] <= end:
+            when, _, what = self.events.pop(0)
+            self.now = max(self.now, when)
+            what()
+        self.now = end
+
+
+class UsbDisplay(Mel007Sim):
+    """On USB the port goes away while the display restarts."""
+
+    line = None
+    restart_delay, restart_time = 0.01, 0.5
+
+    def _firmware(self, cmd, p):
+        super()._firmware(cmd, p)
+        if self.bootloader:             # command BOOTLOADER
+            self._restart()
+
+    def _boot(self, cmd, p):
+        super()._boot(cmd, p)
+        if not self.bootloader:         # command RUN
+            self._restart()
+
+    def _restart(self):
+        """What runs now goes on for a moment after its answer."""
+        self.bootloader, following = not self.bootloader, self.bootloader
+
+        def restarted():
+            self.bootloader = following
+            self.inbuf.clear()
+            self.line.plug()
+
+        self.line.clock.after(self.restart_delay, self.line.unplug)
+        self.line.clock.after(self.restart_delay + self.restart_time, restarted)
+
+
+class Line:
+    """The cable, the driver in the kernel and the display behind it."""
+
+    RATE = 60000.0              # bytes per second, as measured over J1
+
+    def __init__(self, clock, sim):
+        self.clock, self.sim, sim.line = clock, sim, self
+        self.device = None              # a new object each time it is plugged in
+        self.hang = False               # takes no data, sends none
+        self.plug()
+
+    def plug(self):
+        self.device = object()
+
+    def unplug(self):
+        self.device = None
+
+    def receive(self, n):
+        data = b"" if self.hang else self.sim.read(n)
+        self.clock.sleep(len(data) / self.RATE)
+        return data
+
+
+class FakeSerial:
+    """serial.Serial as pyserial 3.5 behaves on Linux, as far as Mel007
+    uses it. Whatever waits moves the clock."""
+
+    def __init__(self, line):
+        self.line = line
+        self.device = None              # the one that was there at open()
+        self.port = self.baudrate = self.write_timeout = None
+        self.dtr = self.rts = True
+        self.is_open = False
+        self.unsent = 0
+        self._timeout = None
+
+    def _gone(self):
+        return self.device is not self.line.device
+
+    def _check(self, error):
+        if not self.is_open:
+            raise serial.PortNotOpenError()
+        if self._gone():
+            raise error
+
+    @property
+    def timeout(self):
+        return self._timeout
+
+    @timeout.setter
+    def timeout(self, t):
+        self._timeout = t
+        if self.is_open and self._gone():
+            raise serial.SerialException("Could not configure port: Input/output error")
+
+    def open(self):
+        if self.is_open:
+            raise serial.SerialException("Port is already open.")
+        if self.line.device is None:
+            raise serial.SerialException(2, "could not open port %s" % self.port)
+        self.device, self.unsent, self.is_open = self.line.device, 0, True
+
+    def close(self):
+        if self.is_open:
+            if self.unsent and not self._gone():
+                self.line.clock.sleep(30)       # closing_wait of the tty
+            self.is_open = False
+
+    def reset_input_buffer(self):
+        self._check(TermiosError(5, "Input/output error"))
+        self.line.sim.reset_input_buffer()
+
+    def reset_output_buffer(self):
+        self._check(TermiosError(5, "Input/output error"))
+        self.unsent = 0
+
+    def write(self, data):
+        """Ends when the display has taken everything: pyserial waits until
+        the port is writable again, also after the last piece, and cdc_acm
+        says so only while no packet is on its way."""
+        gone = serial.SerialException("write failed: Input/output error")
+        clock = self.line.clock
+        end = clock.now + (self.write_timeout or 1e9)
+        self._check(gone)
+        for i in range(0, len(data), 1024):
+            piece = data[i:i + 1024]
+            self.unsent = len(piece)
+            while self.line.hang:
+                if self.write_timeout is None:
+                    raise AssertionError("write() would wait for ever")
+                if clock.now > end - 1e-6:
+                    raise serial.SerialTimeoutException("Write timeout")
+                clock.sleep(min(0.01, end - clock.now))
+                self._check(gone)
+            clock.sleep(len(piece) / self.line.RATE)
+            self._check(gone)
+            self.unsent = 0
+            self.line.sim.write(piece)
+            if clock.now > end:
+                raise serial.SerialTimeoutException("Write timeout")
+        return len(data)
+
+    def read(self, size=1):
+        if self._timeout is None:
+            raise AssertionError("read() could wait for ever")
+        clock, out = self.line.clock, b""
+        end = clock.now + self._timeout
+        while True:
+            self._check(serial.SerialException(
+                "device reports readiness to read but returned no data"))
+            out += self.line.receive(size - len(out))
+            if len(out) == size or clock.now > end - 1e-6:
+                return out
+            clock.sleep(min(0.01, end - clock.now))
+
+
+class LineTest(unittest.TestCase):
+    """Runs the real Mel007 on a simulated line."""
+
+    def setUp(self):
+        self.clock = EventClock()
+        self.sim = UsbDisplay(usb=True, pal=True)
+        self.line = Line(self.clock, self.sim)
+        self.ports = []
+        for patch in (mock.patch.object(mh, "time", self.clock),
+                      mock.patch.object(ms, "time", self.clock),
+                      mock.patch.object(serial, "Serial", self.new_port),
+                      mock.patch.object(mh, "PORT_ERRORS",
+                                        mh.PORT_ERRORS + (TermiosError,)),
+                      mock.patch.object(ms, "PORT_ERRORS",
+                                        ms.PORT_ERRORS + (TermiosError,))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def new_port(self):
+        self.ports.append(FakeSerial(self.line))
+        return self.ports[-1]
+
+
+class PortTest(LineTest):
+    def test_termios_error_is_a_port_error(self):
+        """The two modules as they are loaded on Linux."""
+        def load(module, **others):
+            spec = importlib.util.spec_from_file_location("on_linux", module.__file__)
+            loaded = importlib.util.module_from_spec(spec)
+            with mock.patch.dict(sys.modules, others):
+                spec.loader.exec_module(loaded)
+            return loaded
+
+        termios = types.ModuleType("termios")
+        termios.error = type("error", (Exception,), {})
+        host = load(mh, termios=termios)
+        self.assertIn(termios.error, host.PORT_ERRORS)
+        self.assertIn(termios.error, load(ms, mel007_host=host).PORT_ERRORS)
+
+    def test_write_to_a_hanging_display_ends(self):
+        dev = mh.Mel007("/dev/mel007")
+        self.line.hang = True
+        start = self.clock.now
+        with self.assertRaises(serial.SerialTimeoutException):
+            dev.blit(0, 0, W, H, bytes(2 * W * H))
+        dev.close()
+        self.assertFalse(self.ports[0].is_open)
+        self.assertAlmostEqual(self.clock.now - start, mh.WRITE_TIMEOUT, places=1)
+
+    def test_longest_frames_have_time_enough(self):
+        dev = mh.Mel007("/dev/mel007")
+        dev.blit(0, 0, W, H, b"\x34\x12" * (W * H))
+        self.assertTrue((self.sim.fb == 0x1234).all())
+
+    def test_close_does_not_wait_for_unsent_data(self):
+        dev = mh.Mel007("/dev/mel007")
+        self.line.hang = True
+        with self.assertRaises(serial.SerialTimeoutException):
+            dev.ping_raw()              # the kernel takes it, the display does not
+        self.assertGreater(self.ports[0].unsent, 0)
+        start = self.clock.now
+        dev.close()
+        self.assertFalse(self.ports[0].is_open)
+        self.assertEqual(self.clock.now, start)
+
+    def test_close_never_raises(self):
+        dev = mh.Mel007("/dev/mel007")
+        self.line.unplug()
+        dev.close()
+        self.assertFalse(self.ports[0].is_open)
+        dev.close()                     # and once more
+        dev = mh.Mel007(None, ser=mock.Mock(**{
+            "reset_output_buffer.side_effect": TermiosError(5, "Input/output error"),
+            "close.side_effect": OSError(5, "Input/output error")}))
+        dev.close()
+        dev.ser.close.assert_called_once_with()
+
+    def test_port_that_vanishes_while_it_is_opened(self):
+        with mock.patch.object(FakeSerial, "reset_input_buffer",
+                               side_effect=TermiosError(5, "Input/output error")):
+            with self.assertRaises(TermiosError):
+                mh.Mel007("/dev/mel007")
+        self.assertFalse(self.ports[0].is_open)
+
+    def test_update_whenever_the_port_vanishes(self):
+        """The display restarts a moment after it answered: the port can go
+        away at any point of the next PING (0.43 ms), also just before the
+        input buffer is cleared."""
+        image = base.UpdateTest.image(3000)
+        dev = mh.Mel007("/dev/mel007")
+        for step in range(32):
+            with self.subTest(step=step):
+                self.sim.aprom[:len(image)] = bytes(len(image))
+                self.sim.restart_delay = 0.4 + step * 15e-6
+                self.assertEqual(dev.flash_firmware(image, log=lambda s: None),
+                                 self.sim.fw_name)
+                self.assertEqual(self.sim.aprom[:len(image)], image)
+                self.assertEqual(dev.ser.timeout, 3.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

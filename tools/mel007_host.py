@@ -21,6 +21,22 @@ import time
 
 import serial
 
+try:
+    import termios
+except ImportError:             # Windows
+    termios = None
+
+# What the port can raise, mostly because the display is gone. pyserial
+# lets termios.error through (reset_*_buffer(), open()), which is neither a
+# SerialException nor an OSError.
+PORT_ERRORS = (serial.SerialException, OSError)
+if termios:
+    PORT_ERRORS += (termios.error,)
+
+# A display that hangs takes no more data. The longest frame (64 KB) needs
+# about 1.1 s over J1.
+WRITE_TIMEOUT = 5.0
+
 SYNC_HOST, SYNC_DEV = 0xA5, 0x5A
 CMD_PING, CMD_FILL, CMD_BLIT, CMD_BLIT_RLE = 0x01, 0x02, 0x03, 0x04
 CMD_TOUCH, CMD_RAW, CMD_BEEP, CMD_TEXT = 0x05, 0x06, 0x07, 0x08
@@ -81,15 +97,33 @@ class Mel007:
         self.ser.port = port
         self.ser.baudrate = baud
         self.ser.timeout = timeout
+        self.ser.write_timeout = WRITE_TIMEOUT
         # Keep DTR/RTS low: an Arduino used as USB-serial bridge would
         # otherwise reset and drive the shared TX line.
         self.ser.dtr = False
         self.ser.rts = False
+        self._open()
+
+    def _open(self):
         self.ser.open()
-        self.ser.reset_input_buffer()
+        try:
+            self.ser.reset_input_buffer()
+        except PORT_ERRORS:
+            self.close()
+            raise
 
     def close(self):
-        self.ser.close()
+        """Never raises. What the display did not take is thrown away first:
+        Linux would wait for it, up to 30 s. (Over USB kernels before 6.6
+        cannot throw it away and still wait.)"""
+        try:
+            self.ser.reset_output_buffer()
+        except PORT_ERRORS + (AttributeError,):     # simulators have none
+            pass
+        try:
+            self.ser.close()
+        except PORT_ERRORS:
+            pass
 
     def _read(self, n):
         data = self.ser.read(n)
@@ -131,25 +165,14 @@ class Mel007:
 
     # ---- firmware update through the LDROM bootloader ----
 
-    def _reopen(self):
-        try:
-            self.ser.close()
-        except (serial.SerialException, OSError):
-            pass
-        self.ser.open()
-        self.ser.reset_input_buffer()
-
     def _set_timeout(self, t):
         """Changing the timeout reconfigures an open port, which fails while
         a USB port is gone; then close it and only store the value, the
         next open applies it."""
         try:
             self.ser.timeout = t
-        except (serial.SerialException, OSError):
-            try:
-                self.ser.close()
-            except (serial.SerialException, OSError):
-                pass
+        except PORT_ERRORS:
+            self.close()
             self.ser.timeout = t
 
     def _wait_for(self, bootloader, timeout=10.0):
@@ -166,11 +189,12 @@ class Mel007:
                     name, flags = self.ping_raw()
                     if bool(flags & FLAG_BOOTLOADER) == bootloader:
                         return name
-                except (Mel007Error, serial.SerialException, OSError):
+                except (Mel007Error,) + PORT_ERRORS:
                     time.sleep(0.3)
+                    self.close()
                     try:
-                        self._reopen()
-                    except (serial.SerialException, OSError):
+                        self._open()
+                    except PORT_ERRORS:
                         pass
         finally:
             self._set_timeout(saved)
@@ -184,7 +208,8 @@ class Mel007:
         the display off and on meanwhile. Only over J1: USB is not up yet
         in those 300 ms."""
         end = time.time() + timeout
-        saved, self.ser.timeout = self.ser.timeout, 0.05
+        saved = self.ser.timeout
+        self._set_timeout(0.05)
         try:
             while time.time() < end:
                 self.ser.reset_input_buffer()
@@ -195,7 +220,7 @@ class Mel007:
                 if flags & FLAG_BOOTLOADER:
                     return name
         finally:
-            self.ser.timeout = saved
+            self._set_timeout(saved)
         raise Mel007Error("no bootloader within %.0f s" % timeout)
 
     def run_firmware(self):

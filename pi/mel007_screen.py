@@ -34,11 +34,8 @@ for _d in (HERE, os.path.join(HERE, "..", "tools")):
         break
 import mel007_host as mh  # noqa: E402
 
-try:
-    import serial
-    PORT_ERRORS = (mh.Mel007Error, serial.SerialException, OSError)
-except ImportError:                     # only for offline tests
-    PORT_ERRORS = (mh.Mel007Error, OSError)
+# what a request to the display can raise
+PORT_ERRORS = (mh.Mel007Error,) + mh.PORT_ERRORS
 
 WIDTH, HEIGHT = mh.WIDTH, mh.HEIGHT
 DEFAULT_CALIBRATION = os.path.expanduser("~/.config/mel007/calibration.json")
