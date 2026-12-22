@@ -47,6 +47,7 @@ STATUS = {0: "ok", 1: "crc", 2: "unknown command", 3: "bad arguments",
           4: "overflow", 5: "timeout", 6: "flash error"}
 WIDTH, HEIGHT = 480, 320
 MAX_PAYLOAD = 0xFFFF
+MAX_ANSWER = 256        # longest payload in an answer: a READ of the bootloader
 APROM_SIZE, FLASH_PAGE, WRITE_CHUNK = 0x8000, 512, 256
 # Answers longer than ~200 bytes arrive garbled through an Arduino Uno used
 # as USB-serial bridge at 1 Mbaud (its receive buffer overruns), so the
@@ -136,12 +137,16 @@ class Mel007:
             raise ValueError("payload too long")
         body = bytes([cmd]) + struct.pack("<H", len(payload)) + payload
         self.ser.write(bytes([SYNC_HOST]) + body + bytes([crc8(body)]))
-        while True:
-            b = self._read(1)
-            if b[0] == SYNC_DEV:
-                break
+        # skip what is left of something older, but do not follow a port
+        # that sends garbage without end
+        end = time.monotonic() + (self.ser.timeout or 3.0)
+        while self._read(1)[0] != SYNC_DEV:
+            if time.monotonic() > end:
+                raise Mel007Error("no answer from the display, only garbage")
         hdr = self._read(4)
         rcmd, status, length = hdr[0], hdr[1], hdr[2] | (hdr[3] << 8)
+        if length > MAX_ANSWER:
+            raise Mel007Error("bad length in answer")
         data = self._read(length)
         crc = self._read(1)[0]
         if crc != crc8(hdr + data):
@@ -155,9 +160,12 @@ class Mel007:
     def ping_raw(self):
         """Returns (version text, flags); works with firmware and bootloader."""
         data = self.request(CMD_PING)
+        name, _, rest = data.partition(b"\0")
+        if not rest:
+            raise Mel007Error("bad answer to PING")
         flags = data[-1]
         self.pal = bool(flags & FLAG_PAL) and not flags & FLAG_BOOTLOADER
-        return data[:data.index(0)].decode("ascii"), flags
+        return name.decode("ascii", "replace"), flags
 
     def ping(self):
         name, flags = self.ping_raw()
@@ -304,6 +312,8 @@ class Mel007:
 
     def touch(self):
         data = self.request(CMD_TOUCH)
+        if len(data) != 5:
+            raise Mel007Error("bad answer to TOUCH")
         pressed, a, b = struct.unpack("<BHH", data)
         return bool(pressed), a, b
 
@@ -316,6 +326,8 @@ class Mel007:
     def text(self, x, y, s, scale=2, fg=0xFFFF, bg=0x0000):
         data = self.request(CMD_TEXT, struct.pack("<HHBHH", x, y, scale, fg, bg)
                             + s.encode("ascii"))
+        if len(data) != 2:
+            raise Mel007Error("bad answer to TEXT")
         return struct.unpack("<H", data)[0]
 
 

@@ -4,7 +4,9 @@
 #
 #   python -m unittest discover -s tests -v
 import importlib.util
+import itertools
 import os
+import random
 import sys
 import types
 import unittest
@@ -95,6 +97,8 @@ class Line:
         self.device = None              # a new object each time it is plugged in
         self.number = None              # N in /dev/ttyACMN
         self.hang = False               # takes no data, sends none
+        self.garbage = None             # iterator: arrives instead of the answers
+        self.garbage_pause = 0.001      # seconds per byte
         self.plug()
 
     def serial(self):
@@ -111,6 +115,9 @@ class Line:
         self.device = None
 
     def receive(self, n):
+        if self.garbage:
+            self.clock.sleep(self.garbage_pause)
+            return bytes([next(self.garbage)])
         data = b"" if self.hang else self.sim.read(n)
         self.clock.sleep(len(data) / self.RATE)
         return data
@@ -289,6 +296,66 @@ class PortTest(LineTest):
             with self.assertRaises(TermiosError):
                 mh.Mel007("/dev/mel007")
         self.assertFalse(self.line.ports[0].is_open)
+
+    def timed(self, f, *args):
+        """(error text, simulated seconds) of a request that has to fail."""
+        start = self.clock.now
+        with self.assertRaises(mh.Mel007Error) as e:
+            f(*args)
+        return str(e.exception), self.clock.now - start
+
+    def test_garbage_without_end(self):
+        dev = mh.Mel007("/dev/mel007")
+        rng = random.Random(1)
+        for pause in (0.001, 0.1, 2.9):     # also slower than the read timeout allows
+            self.line.garbage_pause = pause
+            self.line.garbage = itertools.repeat(0x00)
+            error, seconds = self.timed(dev.ping_raw)
+            self.assertIn("garbage", error)
+            self.assertLess(seconds, 6.1)
+            self.line.garbage = iter(lambda: rng.randrange(256), None)
+            for _ in range(20):
+                self.assertLess(self.timed(dev.ping_raw)[1], 20)
+        self.line.garbage = None
+        self.sim.outbuf += b"\x00\xff\xa5"    # the rest of something older
+        self.assertEqual(dev.ping_raw()[0], self.sim.fw_name)
+
+    def test_absurd_length_is_refused_at_once(self):
+        dev = mh.Mel007("/dev/mel007")
+        self.line.garbage = iter(bytes([mh.SYNC_DEV, mh.CMD_PING, 0, 0x01, 0x01]))
+        error, seconds = self.timed(dev.ping_raw)
+        self.assertIn("length", error)
+        self.assertLess(seconds, 0.1)
+
+    def test_wrong_answers(self):
+        """The answer to another command, and every possible wrong bit."""
+        dev = mh.Mel007("/dev/mel007")
+        reply = self.sim._reply
+        self.sim._reply = lambda cmd, *more: reply(mh.CMD_FILL, *more)
+        self.assertIn("answer to 0x02, expected 0x05", self.timed(dev.touch)[0])
+        self.sim._reply = reply
+        for bit in range(8 * 11):
+            with self.subTest(byte=bit // 8, bit=bit % 8):
+                def wrong_bit(*answer, bit=bit):
+                    reply(*answer)
+                    self.sim.outbuf[bit // 8] ^= 1 << bit % 8
+
+                self.sim._reply = wrong_bit
+                self.timed(dev.touch)
+                dev.ser.reset_input_buffer()
+
+    def test_odd_answers(self):
+        """A right frame with a payload that makes no sense."""
+        dev = mh.Mel007("/dev/mel007")
+        for call, cmd, payloads in (
+                (dev.ping_raw, mh.CMD_PING, (b"", b"\0", b"MEL007", b"MEL007\0")),
+                (dev.touch, mh.CMD_TOUCH, (b"", b"\1\2\3\4", bytes(6))),
+                (lambda: dev.text(0, 0, "X"), mh.CMD_TEXT, (b"", b"\1", bytes(3)))):
+            for payload in payloads:
+                with self.subTest(cmd=cmd, payload=payload):
+                    self.sim._firmware = lambda c, p, answer=payload: \
+                        self.sim._reply(c, 0, answer)
+                    self.assertIn("bad answer", self.timed(call)[0])
 
     def test_update_whenever_the_port_vanishes(self):
         """The display restarts a moment after it answered: the port can go
