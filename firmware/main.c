@@ -657,25 +657,26 @@ static void handle_frame(void)
         beep(get16(p), get16(p + 2));
         reply(cmd, ST_OK, 0, 0);
         break;
-    case CMD_TEXT:
-        /* x, y, scale, fg, bg, then the text (no terminator) */
-        if (len < 10 || len > 60) {
+    case CMD_TEXT: {
+        /* x, y, scale, fg, bg, then the text (no terminator). A line that
+         * is too long ends at the right edge, but in height it has to fit:
+         * outside the screen the panel may draw anywhere. */
+        uint16_t x = get16(p), y = get16(p + 2), n = len - 9;
+        uint8_t scale = p[4];
+        char s[52];
+        if (len < 10 || n >= sizeof(s) || !rect_ok(x, y, 1, 8 * scale)) {
             reply(cmd, ST_ARGS, 0, 0);
             break;
         }
-        {
-            char s[52];
-            uint16_t n = len - 9;
-            for (uint16_t i = 0; i < n; i++)
-                s[i] = p[9 + i];
-            s[n] = 0;
-            uint16_t end = panel_text(get16(p), get16(p + 2), s, p[4],
-                                      get16(p + 5), get16(p + 7));
-            out[0] = end & 0xFF;
-            out[1] = end >> 8;
-            reply(cmd, ST_OK, out, 2);
-        }
+        for (uint16_t i = 0; i < n; i++)
+            s[i] = p[9 + i];
+        s[n] = 0;
+        x = panel_text(x, y, s, scale, get16(p + 5), get16(p + 7));
+        out[0] = x & 0xFF;
+        out[1] = x >> 8;
+        reply(cmd, ST_OK, out, 2);
         break;
+    }
     case CMD_BOOTLOADER:
         if (len > sizeof(p)) {  /* must be a mistake: do not restart for it */
             reply(cmd, ST_ARGS, 0, 0);

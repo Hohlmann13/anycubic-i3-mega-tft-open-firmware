@@ -34,7 +34,7 @@ class Mel007Sim:
         self.timeout = 1.0
         self.is_open = True
         self.touch_script = touch_script    # callable or iterable of samples
-        self.texts = []                     # (x, y, text)
+        self.texts = []                     # (x, y, text), without what is cut off
         self.beeps = []
         self.frames = {}                    # command -> count
         self.rx_bytes = 0
@@ -201,7 +201,10 @@ class Mel007Sim:
             if not 10 <= len(p) <= 60:
                 return self._reply(cmd, ST_ARGS)
             x, y, scale = struct.unpack_from("<HHB", p)
-            s = p[9:].decode("ascii")
+            if not self._rect_ok(x, y, 1, 8 * scale):
+                return self._reply(cmd, ST_ARGS)
+            s = p[9:].split(b"\0")[0].decode("ascii", "replace").replace("\ufffd", "?")
+            s = s[:(mh.WIDTH - x) // (6 * scale)]       # what fits into the line
             self.texts.append((x, y, s))
             self._reply(cmd, ST_OK, struct.pack("<H", x + 6 * scale * len(s)))
         elif cmd == mh.CMD_RAW:

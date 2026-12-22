@@ -124,21 +124,18 @@ class FirmwareTest(unittest.TestCase):
         self.assertSound(result)
         return result
 
-    def assertSound(self, result, text_outside=False):
-        """text_outside: there may be TEXT that does not fit on the screen. The
-        firmware does not check that yet."""
+    def assertSound(self, result):
         self.assertIsNone(result.error)
         self.assertEqual(result.violations, [])
         self.assertEqual(result.ignored_writes, [])
         self.assertEqual(result.uart_overruns, 0)
+        self.assertEqual(result.pixels_outside, 0)
         free = result.stack_low - chipsim.Elf(elf_of(IMAGE)).symbols["_ebss"]
         self.assertGreaterEqual(free, STACK_RESERVE,
                                 "the stack comes too close to the variables")
 
-        outside = {got.command for got in result.answers if got.bad_windows}
-        self.assertLessEqual(outside, {mh.CMD_TEXT} if text_outside else set(), result.bad_windows)
-        self.assertEqual(result.bad_window_count, sum(got.bad_windows for got in result.answers),
-                         "in the start screen: %s" % result.bad_windows)
+        # What the controller of a real panel does with such a window is unknown
+        self.assertEqual(result.bad_window_count, 0, result.bad_windows)
         self.assertQuiet(result)
 
     def assertQuiet(self, result):
@@ -228,7 +225,6 @@ class PictureTest(FirmwareTest):
             with self.subTest(run):
                 self.assertSound(result)
                 self.check(self.frames[run[0]], result, *run[1:])
-                self.assertEqual(result.pixels_outside, 0)
                 # 0x02 would be a receive overflow, 0x08 is the USB host
                 self.assertPing(result.answers[-1].raw, 0x21 if run[1] == "uart" else 0x29)
 
@@ -528,7 +524,7 @@ class BadFrameTest(FirmwareTest):
             jobs[seed, model] = ((IMAGE, requests + good, model), {})
         for name, result in chipsim.run_all(jobs).items():
             with self.subTest(name):
-                self.assertSound(result, text_outside=True)
+                self.assertSound(result)
                 requests = jobs[name][0][1]
                 for n in range(0, 120, 2):
                     self.check_answer(requests[n].data, result.answers[n])
@@ -565,9 +561,6 @@ class BadFrameTest(FirmwareTest):
         if len(request) > 4 and len(request) == 5 + struct.unpack_from("<H", request, 2)[0]:
             self.assertIn(got.status, (0, 1, 2, 3), describe(request))
             self.assertEqual(got.raw, answer(request[1], got.status, got.payload))
-        if got.bad_windows:                     # only TEXT gets this far, see assertSound()
-            y, scale = struct.unpack_from("<HB", request, 6)
-            self.assertTrue(scale == 0 or y + 8 * scale > mh.HEIGHT, describe(request))
 
 
 def runs(*pairs):
@@ -651,10 +644,17 @@ def conformance_cases():
         "TEXT without letters": [text(10, 50, 2, b"")],
         "TEXT scale 0": [text(10, 50, 0, b"AB")],
         "TEXT over the right edge": [text(470, 50, 1, b"AB")],
-        "TEXT right of the screen": [text(500, 50, 2, b"AB")],
-        "TEXT at 65535": [text(65535, 50, 2, b"AB")],
+        "TEXT in the last column": [text(479, 50, 1, b"AB")],
+        "TEXT right of the screen": [text(480, 50, 1, b"AB")],
+        "TEXT at x=65535": [text(65535, 50, 2, b"AB")],
         "TEXT at the bottom": [text(10, 312, 1, b"AB")],
         "TEXT one line too low": [text(10, 313, 1, b"AB")],
+        "TEXT too high for its place": [text(10, 310, 3, b"AB")],
+        "TEXT below the screen": [text(10, 400, 1, b"AB")],
+        "TEXT at y=65535": [text(10, 65535, 1, b"AB")],
+        "TEXT largest scale": [text(470, 0, 40, b"AB")],
+        "TEXT scale 41": [text(0, 0, 41, b"AB")],
+        "TEXT scale 255": [text(0, 0, 255, b"AB")],
         "TEXT with a 0 byte": [text(10, 50, 1, b"A\0B")],
         "TEXT not ASCII": [text(10, 50, 1, b"A\xe9B")],
         "garbage before a frame": [b"\x00\x11\x5a\xff" + PING],
@@ -677,8 +677,9 @@ def conformance_cases():
     for name in ("FILL everything", "BLIT", "BLIT one pixel missing", "BLIT outside",
                  "BLIT half a rectangle", "RLE", "RLE too many pixels", "PAL", "PAL 129 colours",
                  "PAL code E0", "PAL no palette size", "PAL too many pixels", "TOUCH", "RAW",
-                 "BEEP", "TEXT", "PING with 0 bytes", "FILL with 9 bytes", "FILL with 65 bytes",
-                 "command 0B", "unknown with 65 bytes", "unknown with 1000 bytes"):
+                 "BEEP", "TEXT", "TEXT below the screen", "PING with 0 bytes",
+                 "FILL with 9 bytes", "FILL with 65 bytes", "command 0B",
+                 "unknown with 65 bytes", "unknown with 1000 bytes"):
         request, = cases[name]
         cases["wrong CRC: " + name] = [request[:-1] + bytes([request[-1] ^ 1])]
     cases["wrong CRC: BOOTLOADER"] = [frame(mh.CMD_BOOTLOADER, crc_error=1)]
@@ -693,24 +694,10 @@ def conformance_cases():
 
 
 # The cases in which the firmware and tools/mel007_sim.py do not agree today:
-# why, what the firmware answers (command, status and payload in hex, without
-# the payload of PING) and the CRC of the picture after that. Whoever makes
-# them agree has to remove the entry here.
-_BLACK = chipsim.picture_crc(testpics.solid(0))
-_CLIP = ("the firmware leaves out letters that do not fit into the line and says how far it "
-         "came, the model counts them all")
-KNOWN_DIFFERENCES = {
-    "TEXT over the right edge": (_CLIP, ["08 00 dc 01"], 0xAB991D84),
-    "TEXT right of the screen": (_CLIP, ["08 00 f4 01"], _BLACK),
-    "TEXT at 65535": (_CLIP + " and raises struct.error", ["08 00 ff ff"], _BLACK),
-    "TEXT with a 0 byte": ("the firmware only takes the text before it", ["08 00 10 00"],
-                           0x7C6A820B),
-    "TEXT not ASCII": ("the firmware shows a question mark, the model raises UnicodeDecodeError",
-                       ["08 00 1c 00"], 0x02B8AF44),
-}
-# In these it opens a window on the panel that does not lie on the panel. What
-# the controller of a real one does with that is unknown.
-KNOWN_BAD_WINDOWS = {"TEXT scale 0", "TEXT one line too low"}
+# {name: (why, what the firmware answers, CRC of the picture after that)}, the
+# answers as a list of command, status and payload in hex, without the payload
+# of PING. Whoever makes them agree has to remove the entry here.
+KNOWN_DIFFERENCES = {}
 
 
 class ConformanceTest(FirmwareTest):
@@ -725,13 +712,13 @@ class ConformanceTest(FirmwareTest):
         results = chipsim.run_all({link: ((IMAGE, requests, link), {}) for link in ("pc", "uart")})
         for link, result in results.items():
             with self.subTest(link):
-                self.assertSound(result, text_outside=True)
+                self.assertSound(result)
                 version, *answers = result.answers
                 model = Mel007Sim(fw_name=version.payload[:-2].decode(), usb=link != "uart", pal=True)
                 self.check(cases, iter(answers), model)
 
     def check(self, cases, answers, model):
-        known, new, bad_windows = {}, {}, set()
+        known, new = {}, {}
         for name, frames in cases.items():
             got = [next(answers) for _ in frames]
             difference = self.difference(frames, got, model)
@@ -739,14 +726,11 @@ class ConformanceTest(FirmwareTest):
                 known[name] = [[self.in_hex(one) for one in got[1:]], got[-1].picture_crc]
             elif difference:
                 new[name] = difference
-            if any(one.bad_windows for one in got):
-                bad_windows.add(name)
         self.assertEqual(new, {})
         self.assertEqual(KNOWN_DIFFERENCES.keys() - known.keys(), set(),
                          "the same now, take them out of KNOWN_DIFFERENCES")
         self.assertEqual(known, {name: today for name, (_, *today) in KNOWN_DIFFERENCES.items()},
                          "the firmware does something else now, but still not what the model does")
-        self.assertEqual(bad_windows, KNOWN_BAD_WINDOWS)
 
     def difference(self, frames, got, model):
         """How the firmware and the model differ, or None."""
@@ -769,12 +753,8 @@ class ConformanceTest(FirmwareTest):
     def ask(model, request):
         """The answer of the model. It has no clock, so what is left of an
         unfinished frame is dropped here."""
-        try:
-            model.write(request)
-        except (UnicodeDecodeError, struct.error) as error:
-            return type(error).__name__.encode()
-        finally:
-            model.inbuf.clear()
+        model.write(request)
+        model.inbuf.clear()
         return model.read(1000)
 
 

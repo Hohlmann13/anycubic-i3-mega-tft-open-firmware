@@ -80,7 +80,7 @@ wrong CRC or a missing answer the host has to draw the whole screen again.
 | 0x05 | TOUCH | – | pressed (1), a (2), b (2): raw values 0–4095 |
 | 0x06 | RAW | panel command (1), data bytes | – |
 | 0x07 | BEEP | duration ms (2), frequency Hz (2) | – |
-| 0x08 | TEXT | x, y (2 each), scale (1), foreground, background (2 each), text (ASCII, at most 51 characters) | x after the last character (2) |
+| 0x08 | TEXT | x, y (2 each), scale (1), foreground, background (2 each), text (ASCII, 1 to 51 characters) | x after the last character shown (2) |
 | 0x09 | BOOTLOADER | – | – (then restart into the bootloader) |
 | 0x0A | BLIT_PAL | x, y, w, h (2 each), palette size n (1, at most 128), n colours (2 each), then codes (below); firmware 0.3.3 and later | – |
 
@@ -124,7 +124,11 @@ reference decoder.
   very short one lasts one period. Firmware up to 0.4.0 plays every tone
   about three times too low and three times too long (simulated).
 * TEXT knows upper case letters, digits and punctuation (5×7 font,
-  scale 1 = 6×8 pixels per character); lower case is shown as upper case.
+  scale 1 = 6×8 pixels per character); lower case is shown as upper case,
+  everything else as a question mark; a 0 byte ends the text. The scale is at
+  least 1, x less than 480, and all 8 × scale pixel rows have to be on the
+  screen, else status 3. Characters that do not fit into the line are left
+  out; the answer tells where the text ended.
 * BOOTLOADER answers first and then restarts the chip from the LDROM. Over
   USB the serial port disappears briefly and comes back; the host must
   reopen it.
