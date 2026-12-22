@@ -211,6 +211,46 @@ waits in the bootloader and usually keeps its last picture: run the
 command again. Rescue for a hanging firmware is described in
 [jailbreak.md](jailbreak.md#9-rescue-without-a-debugger).
 
+## Updates through Moonraker
+
+Mainsail and Fluidd can show new versions of this repository next to those
+of Klipper and KlipperScreen, and install them. The clone on the Pi has to
+be on `main` and without changes: `git status` says `On branch main` and
+`nothing to commit`. Firmware in `firmware/build/`, logs and backups are
+ignored by git and do not count.
+
+1. Add this to `~/printer_data/config/moonraker.conf`:
+   ```ini
+   [update_manager mel007-screen]
+   type: git_repo
+   channel: stable
+   path: ~/anycubic-i3-mega-tft-open-firmware
+   origin: https://github.com/Hohlmann13/anycubic-i3-mega-tft-open-firmware.git
+   primary_branch: main
+   managed_services: mel007-screen
+   ```
+   The section has to have the name of the service. `stable` offers
+   released versions only, the default (`dev`) every commit on `main`.
+2. Allow Moonraker to restart the service, then restart Moonraker itself:
+   ```
+   printf '\nmel007-screen\n' >> ~/printer_data/moonraker.asvc
+   sudo systemctl restart moonraker
+   ```
+
+Nothing is installed before you press the button. An update fetches the
+files of the new version and restarts `mel007-screen`. It leaves alone:
+
+* **the firmware of the display**: always a step of its own, see above;
+* the units, the udev rule and the packages: run
+  `./pi/install_mel007.sh` again if the changelog asks for it.
+
+Moonraker's "hard recovery" deletes the folder and clones it again. What
+git ignores is lost then, also `backups/`: keep a copy of the original
+firmware somewhere else.
+
+To take the entry out, delete the section from `moonraker.conf` and the
+line from `moonraker.asvc`, then restart Moonraker.
+
 ## How the bridge works
 
 * Reads the Xvfb screen straight from its file (`-fbdir`, XWD format, via
