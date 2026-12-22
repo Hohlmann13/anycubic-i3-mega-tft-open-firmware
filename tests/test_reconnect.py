@@ -615,6 +615,51 @@ class PortTest(LineTest):
                 dev.close()
                 self.assertEqual(self.line.number, 0)
 
+    def switch_on(self, busy):
+        """The bootloader has heard the start of a ping on J1 and stays. It
+        is busy at first (USB, or its screen). 16 bytes wait in the UART
+        meanwhile, the rest is lost, so that they can end with half a ping.
+        It gives that up when nothing comes for 100 ms."""
+        write, fifo = self.sim.write, bytearray(4)
+
+        def ready():
+            self.sim.write = write
+            write(bytes(fifo))
+            self.clock.after(0.1, self.sim.inbuf.clear)
+
+        self.line.mute = False
+        self.sim.bootloader = True
+        self.sim.power_on()
+        self.sim.write = lambda data: fifo.extend(data[:16 - len(fifo)])
+        self.clock.after(busy, ready)
+
+    def test_rescue(self):
+        """The first answer is not the only one, see switch_on()."""
+        image = base.UpdateTest.image(3000)
+        dev = mh.Mel007("/dev/mel007")
+        for busy in (0.1, 0.35):                # boot_usb.bin and boot.bin
+            for phase in range(5):
+                with self.subTest(busy=busy, phase=phase):
+                    self.sim.aprom[:3000] = bytes(3000)
+                    self.line.mute = True       # the firmware hangs
+                    self.clock.after(8 + phase / 100, lambda busy=busy: self.switch_on(busy))
+                    self.assertEqual(dev.rescue(), self.sim.bl_name)
+                    self.assertEqual(dev.ser.timeout, 3.0)
+                    dev.flash_firmware(image, log=lambda s: None)
+                    self.assertEqual(self.sim.aprom[:3000], image)
+
+    def test_rescue_without_bootloader(self):
+        dev = mh.Mel007("/dev/mel007")
+        for mute in (True, False):              # nothing answers, or the firmware
+            with self.subTest(mute=mute):
+                self.line.mute = mute
+                self.clock.wrong_by = 0
+                self.clock.after(0.5, self.clock.set_right)
+                error, seconds = self.timed(dev.rescue, 2)
+                self.assertIn("no bootloader within 2 s", error)
+                self.assertAlmostEqual(seconds, 2, delta=0.1)
+                self.assertEqual(dev.ser.timeout, 3.0)
+
     def test_clock_is_set_while_waiting(self):
         """A Pi starts with a wrong clock and sets it when the network is up."""
         dev = mh.Mel007("/dev/mel007")

@@ -242,6 +242,12 @@ class Mel007:
                 except Mel007Error:
                     continue
                 if flags & FLAG_BOOTLOADER:
+                    # It was busy while it started. Now it answers all the
+                    # pings that had to wait and takes what comes next for
+                    # the rest of one that was cut off, until it hears
+                    # nothing for 100 ms.
+                    time.sleep(0.5)
+                    self.ser.reset_input_buffer()
                     return name
         finally:
             self._set_timeout(saved)
