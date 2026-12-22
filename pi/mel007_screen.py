@@ -71,12 +71,18 @@ class XwdFramebuffer:
 
     def __init__(self, path):
         self.path = path
-        self.f = open(path, "rb")
+        self.f, self.mm = open(path, "rb"), None
         try:
             self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
-        except (ValueError, OSError):
-            self.f.close()
+            self._read_header()
+        except BaseException:
+            self.close()
             raise
+
+    def _read_header(self):
+        path = self.path
+        if len(self.mm) < XWD_HEADER.size:
+            raise ValueError("%s is shorter than a header" % path)
         h = XWD_HEADER.unpack_from(self.mm, 0)
         header_size, version, fmt, _depth, width, height = h[:6]
         byte_order, bpp, stride = h[7], h[11], h[12]
@@ -97,10 +103,13 @@ class XwdFramebuffer:
         self.inode = os.fstat(self.f.fileno()).st_ino
 
     def close(self):
+        """Never raises."""
         try:
-            self.mm.close()
-        finally:
-            self.f.close()
+            if self.mm is not None:
+                self.mm.close()
+        except BufferError:     # an exception on its way still holds a view
+            pass
+        self.f.close()
 
     def replaced(self):
         """True if Xvfb was restarted and wrote a new file."""

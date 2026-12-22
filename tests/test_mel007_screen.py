@@ -165,6 +165,35 @@ class XwdTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ms.XwdFramebuffer(self.path)
 
+    def test_unfinished_file(self):
+        """Xvfb creates the file first and fills it then."""
+        write_xwd(self.path, np.zeros((H, W), np.uint16), 16, (0xF800, 0x07E0, 0x001F))
+        with open(self.path, "rb") as f:
+            whole = f.read()
+        files = []
+
+        def recording_open(*args):
+            files.append(open(*args))
+            return files[-1]
+
+        for part in (b"", whole[:1], whole[:99], bytes(100), bytes(len(whole)),
+                     whole[:100], whole[:-1]):
+            with open(self.path, "wb") as f:
+                f.write(part)
+            with mock.patch.object(ms, "open", recording_open, create=True):
+                with self.assertRaises(ValueError):
+                    ms.XwdFramebuffer(self.path)
+            self.assertTrue(files[-1].closed)
+
+    def test_close_while_a_picture_is_in_use(self):
+        write_xwd(self.path, np.zeros((H, W), np.uint16), 16, (0xF800, 0x07E0, 0x001F))
+        fb = ms.XwdFramebuffer(self.path)
+        view = np.frombuffer(fb.mm, np.uint8)
+        fb.close()
+        self.assertTrue(fb.f.closed)
+        del view
+        fb.close()
+
     def test_fit(self):
         self.assertEqual(ms.fit(np.ones((300, 500), np.uint16)).shape, (H, W))
         small = ms.fit(np.ones((10, 10), np.uint16))
