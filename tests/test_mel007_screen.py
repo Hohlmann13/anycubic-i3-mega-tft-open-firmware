@@ -485,6 +485,50 @@ class TouchTest(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(cal.apply(100, 100), (11, 12))
 
+    def test_broken_calibration_file(self):
+        guess = ms.Calibration().apply(2000, 2000)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ms, "log") as log:
+            path = os.path.join(d, "cal.json")
+            self.assertFalse(ms.Calibration.load(path)[1])
+            log.assert_not_called()                 # no file is no error
+            for content in (
+                    "", "{", "[]", "{}", "null", "1", '"matrix"', '{"matrix": null}',
+                    '{"matrix": 1}', '{"matrix": "abc"}', '{"matrix": {"a": 1}}',
+                    '{"matrix": []}', '{"matrix": [1, 2, 3]}', '{"matrix": [[1, 2], [3, 4]]}',
+                    '{"matrix": [[1, 0, 0], [0, 1]]}', '{"matrix": [[1, 0, 0], [0, 1, "x"]]}',
+                    '{"matrix": [[1, 0, 0], [0, 1, null]]}', '{"matrix": [[1, 0, 0], [0, 1, NaN]]}',
+                    '{"matrix": [[1, 0, 0], [0, 1, -Infinity]]}',
+                    '{"matrix": [[1, 0, 0], [0, 1, 1%s]]}' % ("0" * 400),
+                    '{"matrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}', "[" * 100000,
+                    "\0" * 100, "\xff\xfe"):
+                with self.subTest(content=content[:60]):
+                    log.reset_mock()
+                    with open(path, "w", encoding="latin-1") as f:
+                        f.write(content)
+                    cal, ok = ms.Calibration.load(path)
+                    self.assertFalse(ok)
+                    self.assertEqual(cal.apply(2000, 2000), guess)
+                    self.assertIn("ignoring", log.call_args.args[0])
+            log.reset_mock()
+            self.assertFalse(ms.Calibration.load(d)[1])     # a folder
+            self.assertIn("ignoring", log.call_args.args[0])
+
+    def test_calibration_is_saved_completely_or_not_at_all(self):
+        def disk_full(data, f, **kw):
+            f.write('{"matrix": [[')
+            raise OSError(28, "No space left on device")
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cal.json")
+            ms.Calibration([[0.1, 0, 1], [0, 0.1, 2]]).save(path)
+            with mock.patch.object(ms.json, "dump", disk_full):
+                with self.assertRaises(OSError):
+                    ms.Calibration().save(path)
+            self.assertEqual(ms.Calibration.load(path)[0].apply(100, 100), (11, 12))
+            ms.Calibration([[0.2, 0, 1], [0, 0.2, 2]]).save(path)
+            self.assertEqual(ms.Calibration.load(path)[0].apply(100, 100), (21, 22))
+            self.assertEqual(os.listdir(d), ["cal.json"])
+
     def test_calibrate_with_sim(self):
         def script():
             for x, y in ms.CAL_POINTS:

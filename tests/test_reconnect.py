@@ -761,6 +761,16 @@ class ReconnectTest(LineTest):
         self.sim.power_on()
         self.line.plug()
 
+    def test_broken_calibration_file(self):
+        with open(os.path.join(self.fbdir, "none.json"), "w") as f:
+            f.write("[]")
+        self.tap(1)
+        self.run_bridge(2)
+        self.assert_shown()
+        self.assert_clicks(1)
+        self.assertIn("ignoring calibration file", self.logs[0])
+        self.assertIn("using a guess", self.logs[1])
+
     def test_plugged_in_later(self):
         self.line.unplug()
         self.clock.after(7, self.plug)

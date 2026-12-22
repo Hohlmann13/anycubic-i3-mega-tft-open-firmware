@@ -324,18 +324,30 @@ class Calibration:
 
     @classmethod
     def load(cls, path):
+        """Returns (calibration, True), or (guess, False) if there is no
+        usable file."""
         try:
             with open(path) as f:
-                return cls(json.load(f)["matrix"]), True
-        except (OSError, ValueError, KeyError):
-            return cls(), False
+                m = np.array(json.load(f)["matrix"], dtype=float)
+            if m.shape != (2, 3) or not np.isfinite(m).all():
+                raise ValueError("the matrix is not 2 x 3 numbers")
+            return cls(m), True
+        except FileNotFoundError:
+            pass
+        except Exception as e:          # it can contain anything
+            log("ignoring calibration file %s: %s: %s" % (path, type(e).__name__, e))
+        return cls(), False
 
     def save(self, path, **extra):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         data = {"matrix": self.m.tolist()}
         data.update(extra)
-        with open(path, "w") as f:
+        # first into another file: an error or a power cut leaves the old one
+        with open(path + ".tmp", "w") as f:
             json.dump(data, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(path + ".tmp", path)
 
 
 class TouchFilter:
