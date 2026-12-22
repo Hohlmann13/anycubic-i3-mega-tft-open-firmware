@@ -130,7 +130,7 @@ class FakeSerial:
     def __init__(self, line):
         self.line = line
         self.device = self.number = None    # what was there at open()
-        self.port = self.baudrate = self.write_timeout = None
+        self.port = self.baudrate = self.write_timeout = self.exclusive = None
         self.dtr = self.rts = True
         self.is_open = False
         self.unsent = 0
@@ -161,6 +161,9 @@ class FakeSerial:
         if self.line.device is None or self.port not in (
                 "/dev/mel007", "/dev/ttyACM%d" % self.line.number):
             raise serial.SerialException(2, "could not open port %s" % self.port)
+        if self.exclusive and any(p.is_open and p.device is self.line.device
+                                  for p in self.line.ports):
+            raise serial.SerialException(11, "Could not exclusively lock port")
         self.device, self.number = self.line.device, self.line.number
         self.unsent, self.is_open = 0, True
 
@@ -296,6 +299,14 @@ class PortTest(LineTest):
             with self.assertRaises(TermiosError):
                 mh.Mel007("/dev/mel007")
         self.assertFalse(self.line.ports[0].is_open)
+
+    def test_one_program_at_a_time(self):
+        bridge = mh.Mel007("/dev/mel007")
+        with self.assertRaisesRegex(serial.SerialException, "lock"):
+            mh.Mel007("/dev/mel007")
+        self.assertEqual(bridge.ping_raw()[0], self.sim.fw_name)
+        bridge.close()
+        mh.Mel007("/dev/mel007").close()
 
     def timed(self, f, *args):
         """(error text, simulated seconds) of a request that has to fail."""

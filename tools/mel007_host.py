@@ -99,6 +99,9 @@ class Mel007:
         self.ser.baudrate = baud
         self.ser.timeout = timeout
         self.ser.write_timeout = WRITE_TIMEOUT
+        # Linux lets two programs open a port, and they would steal each
+        # other's answers (an update while the bridge runs, for example).
+        self.ser.exclusive = True
         # Keep DTR/RTS low: an Arduino used as USB-serial bridge would
         # otherwise reset and drive the shared TX line.
         self.ser.dtr = False

@@ -157,10 +157,14 @@ then lets you draw for 15 s to check.
 ## Test pattern without X
 
 ```
+sudo systemctl stop mel007-screen
 python3 pi/mel007_screen.py pattern --port /dev/mel007
+sudo systemctl start mel007-screen
 ```
 
-Sends a test pattern and measures the transfer (on Windows: `--port COMx`).
+Sends a test pattern and measures the transfer (on Windows only the middle
+line, with `--port COMx`). Only one program at a time can use the port:
+while the service runs, others get "Could not exclusively lock port".
 
 ## Firmware updates from the Pi
 
