@@ -7,8 +7,10 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
+import serial
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -29,6 +31,21 @@ def rle_decode(data):
 def device(**kw):
     sim = Mel007Sim(**kw)
     return sim, mh.Mel007(None, ser=sim)
+
+
+class FakeClock:
+    """Takes the place of the time module: waiting costs no real time."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    time = monotonic
+
+    def sleep(self, seconds):
+        self.now += seconds
 
 
 class RleTest(unittest.TestCase):
@@ -447,6 +464,156 @@ class FlashTest(unittest.TestCase):
         sim, dev = device()
         sim.write(bytes([0xA5, 0x01, 0, 0, 0x55]))
         self.assertEqual(sim.read(6)[2], 1)
+
+
+class FlippingSim(Mel007Sim):
+    """The flash gets one bit wrong, the first time it is written."""
+
+    def __init__(self, addr, bit, **kw):
+        super().__init__(**kw)
+        self.flip = (addr, bit)
+
+    def _boot(self, cmd, p):
+        super()._boot(cmd, p)
+        if cmd == mh.CMD_WRITE and self.flip:
+            start = struct.unpack_from("<I", p)[0]
+            if start <= self.flip[0] < start + len(p) - 4:
+                self.aprom[self.flip[0]] ^= self.flip[1]
+                self.flip = None
+
+
+class AbortingSim(Mel007Sim):
+    """Everything stops at request number `at`: the request gets lost
+    ("before"), is cut off halfway like when the power fails ("during") or
+    is done and only the answer gets lost ("after")."""
+
+    def __init__(self, at, how, **kw):
+        super().__init__(**kw)
+        self.at, self.how = at, how
+        self.dead = False
+
+    def write(self, data):
+        if not self.dead:
+            if self.at != 0:
+                self.at -= 1
+                return super().write(data)
+            self.dead = True
+            if self.how == "after":
+                super().write(data)
+            elif self.how == "during":
+                self._half(data[1], data[4:-1])
+            self.outbuf.clear()
+        raise serial.SerialException("port gone")
+
+    def _half(self, cmd, p):
+        if cmd == mh.CMD_ERASE:
+            addr, n = struct.unpack("<II", p)
+            half = n // 2 // mh.FLASH_PAGE * mh.FLASH_PAGE
+            if half:
+                self._boot(cmd, struct.pack("<II", addr, half))
+        elif cmd == mh.CMD_WRITE:
+            self._boot(cmd, p[:4 + max(4, (len(p) - 4) // 8 * 4)])
+
+    def power_cycle(self):
+        self.at, self.dead = -1, False
+        self.bootloader = not self._app_valid()
+
+
+class UpdateTest(unittest.TestCase):
+    """The bootloader starts whatever has plausible vectors, so a bad or
+    unfinished update must never leave any."""
+
+    def setUp(self):
+        patch = mock.patch.object(mh, "time", FakeClock())
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def image(size, seed=0):
+        img = bytearray(np.random.default_rng(seed).integers(0, 256, size, dtype=np.uint8))
+        pc = 0xC1 if size > 0xC1 else (size - 2) | 1
+        img[0:8] = struct.pack("<II", 0x20001000, pc)
+        return bytes(img)
+
+    def install(self, sim, img):
+        sim.aprom[:len(img)] = img
+        self.assertTrue(sim._app_valid())
+
+    def test_order(self):
+        sim, dev = device()
+        img, logs = self.image(5000), []
+        dev.flash_firmware(img, log=logs.append)
+        self.assertEqual(logs, ["bootloader: %s" % sim.bl_name, "erased 5120 bytes",
+                                "written 5000 bytes", "verified",
+                                "running: %s" % sim.fw_name])
+
+    def test_flipped_bit_is_found_and_never_valid(self):
+        old, new = self.image(6000, 1), self.image(7388, 2)
+        # in the vectors (start address 0xC1 -> 0x81 still looks right), in
+        # the rest of the first block, in the middle and in the last block
+        for addr, bit in ((4, 0x40), (0, 0x01), (8, 0x01), (255, 0x80), (256, 0x01),
+                          (len(new) // 2, 0x10), (len(new) - 1, 0x01)):
+            with self.subTest(addr=addr):
+                sim = FlippingSim(addr, bit)
+                self.install(sim, old)
+                dev, logs = mh.Mel007(None, ser=sim), []
+                with self.assertRaisesRegex(mh.Mel007Error, "verify failed at"):
+                    dev.flash_firmware(new, log=logs.append)
+                self.assertIsNone(sim.flip)
+                self.assertNotIn("verified", logs)
+                self.assertFalse(sim._app_valid())
+                self.assertTrue(sim.bootloader)
+                self.assertNotIn(mh.CMD_RUN, sim.frames)
+                dev.flash_firmware(new, log=logs.append)        # and once more
+                self.assertEqual(bytes(sim.aprom[:len(new)]), new)
+                self.assertFalse(sim.bootloader)
+
+    def test_aborted_update_is_never_valid_but_incomplete(self):
+        old, new = self.image(3000, 3), self.image(2100, 4)
+        for how in ("before", "during", "after"):
+            left = {"old": 0, "none": 0, "new": 0}
+            for at in range(1000):
+                sim = AbortingSim(at, how)
+                self.install(sim, old)
+                try:
+                    mh.Mel007(None, ser=sim).flash_firmware(new, log=lambda s: None)
+                except (mh.Mel007Error, serial.SerialException):
+                    pass
+                if not sim.dead:            # went through: every request had its turn
+                    break
+                with self.subTest(how=how, request=at):
+                    if sim._app_valid():
+                        found = "old" if sim.aprom[:len(old)] == old else "new"
+                        self.assertEqual(sim.aprom[:len(new)], old[:len(new)]
+                                         if found == "old" else new)
+                    else:
+                        found = "none"
+                    left[found] += 1
+                    sim.power_cycle()
+                    mh.Mel007(None, ser=sim).flash_firmware(new, log=lambda s: None)
+                    self.assertEqual(sim.aprom[:len(new)], new)
+                    self.assertFalse(sim.bootloader)
+            self.assertEqual(sim.aprom[:len(new)], new)
+            self.assertTrue(all(left.values()), left)
+
+    def test_odd_sizes(self):
+        for size in (12, 250, 255, 256, 257, 262, 263, 264, 265, 511, 512, 513, 7389,
+                     mh.APROM_SIZE - 1, mh.APROM_SIZE):
+            with self.subTest(size=size):
+                sim, dev = device()
+                sim.aprom[:] = b"\x00" * len(sim.aprom)
+                img = self.image(size)
+                self.assertEqual(dev.flash_firmware(img, log=lambda s: None), sim.fw_name)
+                end = -(-size // mh.FLASH_PAGE) * mh.FLASH_PAGE
+                self.assertEqual(sim.aprom[:end], img + b"\xff" * (end - size))
+                self.assertFalse(any(sim.aprom[end:]))      # the rest is left alone
+
+    def test_image_the_bootloader_would_not_start(self):
+        for pc in (1, 7, 0xC0, 0x8001):
+            sim, dev = device()
+            with self.assertRaises(ValueError):
+                dev.flash_firmware(struct.pack("<II", 0x20001000, pc) + b"\xff" * 1000)
+            self.assertFalse(sim.bootloader)
 
 
 if __name__ == "__main__":

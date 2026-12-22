@@ -36,6 +36,9 @@ APROM_SIZE, FLASH_PAGE, WRITE_CHUNK = 0x8000, 512, 256
 # as USB-serial bridge at 1 Mbaud (its receive buffer overruns), so the
 # read-back uses smaller blocks than the bootloader allows (256).
 READ_CHUNK = 128
+# All the bootloader looks at before it starts a firmware: the first two
+# vectors, stack pointer and start address.
+VECTORS = 8
 FLAG_XTAL, FLAG_OVERFLOW, FLAG_BOOTLOADER, FLAG_USB = 1, 2, 4, 8
 FLAG_RESCUE = 0x10      # bootloader held by a finger on the screen at power-on
 FLAG_PAL = 0x20         # firmware knows BLIT_PAL (0.3.3 and later)
@@ -210,30 +213,43 @@ class Mel007:
         time.sleep(0.3)
         return self._wait_for(True)
 
+    def _write_flash(self, addr, data):
+        for i in range(0, len(data), WRITE_CHUNK):
+            self.request(CMD_WRITE, struct.pack("<I", addr + i)
+                         + data[i:i + WRITE_CHUNK])
+
+    def _verify_flash(self, addr, data):
+        for i in range(0, len(data), READ_CHUNK):
+            part = data[i:i + READ_CHUNK]
+            if self.request(CMD_READ, struct.pack("<IH", addr + i, len(part))) != part:
+                raise Mel007Error("verify failed at 0x%05x" % (addr + i))
+
     def flash_firmware(self, image, log=print):
         """Writes a firmware image (bytes, from address 0) into the APROM."""
         if not 8 <= len(image) <= APROM_SIZE:
             raise ValueError("image size %d out of range" % len(image))
         sp, pc = struct.unpack("<II", image[:8])
-        if not (0x20000000 < sp <= 0x20001000 and pc & 1 and pc < len(image)):
+        if not (0x20000000 < sp <= 0x20001000 and pc & 1
+                and VECTORS < pc < len(image)):
             raise ValueError("this does not look like a MEL007 firmware image")
         image = image + b"\xff" * (-len(image) % 4)
         log("bootloader: %s" % self.enter_bootloader())
         erase = -(-len(image) // FLASH_PAGE) * FLASH_PAGE
         self.request(CMD_ERASE, struct.pack("<II", 0, erase))
         log("erased %d bytes" % erase)
-        # the first chunk holds the vectors: write it last, so an aborted
-        # update never looks like a valid firmware
-        offsets = list(range(WRITE_CHUNK, len(image), WRITE_CHUNK)) + [0]
-        for off in offsets:
-            self.request(CMD_WRITE, struct.pack("<I", off)
-                         + image[off:off + WRITE_CHUNK])
+        # The vectors come last, after all the rest was read back: an update
+        # that fails or stops anywhere leaves a display that waits in the
+        # bootloader for the next attempt, never a bad firmware that starts.
+        self._write_flash(VECTORS, image[VECTORS:])
         log("written %d bytes" % len(image))
-        for off in range(0, len(image), READ_CHUNK):
-            n = min(READ_CHUNK, len(image) - off)
-            got = self.request(CMD_READ, struct.pack("<IH", off, n))
-            if got != image[off:off + n]:
-                raise Mel007Error("verify failed at 0x%05x" % off)
+        self._verify_flash(VECTORS, image[VECTORS:])
+        try:
+            self._write_flash(0, image[:VECTORS])
+            self._verify_flash(0, image[:VECTORS])
+        except Mel007Error:
+            # wrong vectors can still look right: remove them again
+            self.request(CMD_ERASE, struct.pack("<II", 0, FLASH_PAGE))
+            raise
         log("verified")
         name = self.run_firmware()
         log("running: %s" % name)
