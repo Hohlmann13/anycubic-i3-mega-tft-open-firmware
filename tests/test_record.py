@@ -228,6 +228,13 @@ class RecordCase(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.pi = FakePi(folder.name)
+        # The default folders are in the home folder: never the real one, also
+        # if a test fails.
+        self.home = os.path.join(folder.name, "home")
+        os.mkdir(self.home)
+        home = mock.patch.dict(os.environ, HOME=self.home, USERPROFILE=self.home)
+        home.start()
+        self.addCleanup(home.stop)
 
     def at(self, hours, action, *args):
         self.pi.events.append((hours * HOUR, lambda: action(*args)))
@@ -970,19 +977,20 @@ class EndTest(RecordCase):
         self.assertEqual((self.read("samples.csv"), self.read("summary.txt")), before)
 
     def test_default_folder(self):
-        home = os.path.join(self.pi.root, "home")
-        with mock.patch.dict(os.environ, HOME=home, USERPROFILE=home), \
-                mock.patch.object(rec, "INTERVAL", 600), contextlib.redirect_stdout(io.StringIO()):
-            os.makedirs(os.path.join(home, "printer_data", "logs"))
-            self.pi.klippy_log = os.path.join(home, "printer_data", "logs", "klippy.log")
-            self.pi.flush_klippy()
+        logs = os.path.join(self.home, "printer_data", "logs")
+        os.makedirs(logs)
+        self.pi.klippy_log = os.path.join(logs, "klippy.log")
+        self.pi.flush_klippy()
+        with mock.patch.object(rec, "INTERVAL", 600), contextlib.redirect_stdout(io.StringIO()):
             for options in ([], ["--out=~/results"]):       # a shell leaves this ~ as it is
                 rec.main(["--hours", "0.2", *options],
                          root=self.pi.root, run=self.pi.run, clock=self.pi)
-        self.assertEqual(sorted(os.listdir(home)), ["mel007-record", "printer_data", "results"])
-        folders = os.listdir(os.path.join(home, "mel007-record"))
-        self.assertRegex(folders[0], r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d$")
-        self.assertEqual(sorted(os.listdir(os.path.join(home, "mel007-record", folders[0]))),
+        self.assertEqual(sorted(os.listdir(self.home)),
+                         ["mel007-record", "printer_data", "results"])
+        records = os.path.join(self.home, "mel007-record")
+        folder, = os.listdir(records)
+        self.assertRegex(folder, r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d$")
+        self.assertEqual(sorted(os.listdir(os.path.join(records, folder))),
                          ["samples.csv", "summary.txt"])
 
 
