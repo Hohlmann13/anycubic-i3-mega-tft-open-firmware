@@ -9,10 +9,12 @@ import os
 import random
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
 
+import numpy as np
 import serial
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -37,6 +39,7 @@ class EventClock(base.FakeClock):
     def __init__(self):
         super().__init__()
         self.events = []
+        self.order = itertools.count()
         self.wrong_by = 0               # wall clock, until the network sets it
 
     def time(self):
@@ -46,8 +49,8 @@ class EventClock(base.FakeClock):
         self.wrong_by = 1e8
 
     def after(self, seconds, what):
-        self.events.append((self.now + seconds, len(self.events), what))
-        self.events.sort(key=lambda e: e[:2])
+        self.events.append((self.now + seconds, next(self.order), what))
+        self.events.sort()
 
     def sleep(self, seconds):
         end = self.now + seconds
@@ -80,11 +83,17 @@ class UsbDisplay(Mel007Sim):
 
         def restarted():
             self.bootloader = following
-            self.inbuf.clear()
+            self.power_on()
             self.line.plug()
 
         self.line.clock.after(self.restart_delay, self.line.unplug)
         self.line.clock.after(self.restart_delay + self.restart_time, restarted)
+
+    def power_on(self):
+        """The old picture and half a frame are gone."""
+        self.fb[:] = 0
+        self.inbuf.clear()
+        self.outbuf.clear()
 
 
 class Line:
@@ -98,6 +107,8 @@ class Line:
         self.device = None              # a new object each time it is plugged in
         self.number = None              # N in /dev/ttyACMN
         self.hang = False               # takes no data, sends none
+        self.mute = False               # takes data, but no answer arrives; on
+                                        # J1 this is also what a hang looks like
         self.garbage = None             # iterator: arrives instead of the answers
         self.garbage_pause = 0.001      # seconds per byte
         self.plug()
@@ -117,8 +128,11 @@ class Line:
 
     def receive(self, n):
         if self.garbage:
+            byte = next(self.garbage)
             self.clock.sleep(self.garbage_pause)
-            return bytes([next(self.garbage)])
+            return bytes([byte])
+        if self.mute:
+            self.sim.outbuf.clear()
         data = b"" if self.hang else self.sim.read(n)
         self.clock.sleep(len(data) / self.RATE)
         return data
@@ -323,8 +337,7 @@ class PointerTest(unittest.TestCase):
 
     def test_without_python_xlib(self):
         with mock.patch.dict(sys.modules, Xlib=None):
-            with mock.patch.object(ms, "log"):
-                self.assertIsInstance(ms.make_pointer("auto", ":99"), ms.XdotoolPointer)
+            self.assertIsInstance(ms.make_pointer("auto", ":99"), ms.XdotoolPointer)
             with self.assertRaises(ImportError):
                 ms.make_pointer("xtest", ":99")
 
@@ -551,6 +564,296 @@ class PortTest(LineTest):
         self.clock.after(1, self.clock.set_right)
         self.assertEqual(ms.wait_tap(dev), (1000, 2000))
         self.assertEqual(self.clock.wrong_by, 1e8)
+
+
+class ReconnectTest(LineTest):
+    """The whole service, cmd_run(), with a simulated X server. In most
+    tests something breaks after 3 s and works again after 18 s."""
+
+    BREAK, REPAIR = 3, 18
+
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.fbdir = folder.name
+        self.fb_path = os.path.join(self.fbdir, "Xvfb_screen0")
+        self.framebuffers = []
+        self.logs = []
+        self.finger = None              # raw touch reading while it is down
+        self.sim.touch_script = lambda: \
+            (True,) + self.finger if self.finger else (False, 0, 0)
+        self.x = FakeX()
+        open_framebuffer = ms.XwdFramebuffer
+
+        def recorded(path):
+            self.framebuffers.append(open_framebuffer(path))
+            return self.framebuffers[-1]
+
+        for patch in (mock.patch.dict(sys.modules, self.x.modules()),
+                      mock.patch.object(ms, "XwdFramebuffer", recorded),
+                      mock.patch.object(ms, "log", self.logs.append)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.start_x(ms.test_pattern())
+
+    # ---- the X server ----
+
+    def let_go(self):
+        """Windows does not replace a file that is still mapped."""
+        if os.name == "nt":
+            for fb in self.framebuffers:
+                fb.close()
+
+    def start_x(self, picture):
+        """Xvfb starts with a new file."""
+        self.picture = picture
+        base.write_xwd(self.fb_path + "~", picture, 16, (0xF800, 0x07E0, 0x001F))
+        self.let_go()
+        os.replace(self.fb_path + "~", self.fb_path)
+        self.x.stop()
+        self.x.start()
+
+    def stop_x(self):
+        self.let_go()
+        os.remove(self.fb_path)
+        self.x.stop()
+
+    def draw(self, picture):
+        """Something on the X screen changes."""
+        self.picture = picture
+        with open(self.fb_path, "r+b") as f:
+            f.seek(-picture.nbytes, os.SEEK_END)
+            f.write(picture.astype("<u2").tobytes())
+
+    @staticmethod
+    def page(seed):
+        """A picture that is quick to send."""
+        small = np.random.default_rng(seed).integers(0, 65536, (8, 12), np.uint16)
+        return np.kron(small, np.ones((40, 40), np.uint16)).astype(np.uint16)
+
+    @staticmethod
+    def noise(seed):
+        """A picture that takes 5 s over J1."""
+        return np.random.default_rng(seed).integers(0, 65536, (H, W), np.uint16)
+
+    # ---- running the bridge ----
+
+    def run_bridge(self, seconds, *options):
+        args = ms.make_parser().parse_args(
+            ["run", "--port", "/dev/mel007", "--fbdir", self.fbdir, "--fps", "5",
+             "--calibration", os.path.join(self.fbdir, "none.json")] + list(options))
+        end = self.clock.now + seconds
+        ms.cmd_run(args, should_stop=lambda: self.clock.now >= end)
+        # nothing stays open
+        self.assertFalse(any(p.is_open for p in self.line.ports))
+        self.assertTrue(all(fb.f.closed for fb in self.framebuffers))
+        self.assertEqual(self.x.connections, [])
+
+    def assert_shown(self):
+        np.testing.assert_array_equal(self.sim.fb, self.picture)
+
+    def assert_recovers(self, *errors, within=3.0):
+        """The display shows the right picture before anything breaks and
+        again within some seconds after the repair."""
+        self.clock.after(self.BREAK - 0.1, self.assert_shown)
+        self.run_bridge(self.REPAIR + within)
+        self.assert_shown()
+        self.assert_logged(errors, connections=2)
+
+    def assert_logged(self, errors, connections):
+        """Each error is logged when it starts, not at every attempt."""
+        found = [line for line in self.logs if "retrying" in line]
+        self.assertEqual(len(found), len(set(found)), found)
+        for error in errors:
+            self.assertTrue(any(error in line for line in found), (error, found))
+        for line in found:
+            self.assertTrue(any(error in line for error in errors), line)
+        self.assertEqual(sum(line.startswith("display: ") for line in self.logs),
+                         connections)
+
+    def unplug(self):
+        self.line.unplug()
+
+    def plug(self):
+        self.line.hang = False
+        self.sim.power_on()
+        self.line.plug()
+
+    def test_plugged_in_later(self):
+        self.line.unplug()
+        self.clock.after(7, self.plug)
+        self.run_bridge(10)
+        self.assert_shown()
+        self.assert_logged(["could not open port"], connections=1)
+
+    def test_unplugged_while_idle(self):
+        self.clock.after(self.BREAK, self.unplug)
+        self.clock.after(self.REPAIR, self.plug)
+        self.assert_recovers("write failed", "could not open port")
+
+    def test_unplugged_for_a_moment(self):
+        """Without the udev rule the display must come back as /dev/ttyACM0:
+        nothing may hold the old port open meanwhile."""
+        self.clock.after(self.BREAK, self.unplug)
+        self.clock.after(self.BREAK + 0.5, self.plug)
+        self.run_bridge(self.BREAK + 3, "--port", "/dev/ttyACM0")
+        self.assert_shown()
+        self.assert_logged(["write failed"], connections=2)
+
+    def test_unplugged_during_an_update(self):
+        self.clock.after(self.BREAK, lambda: self.draw(self.noise(1)))
+        self.clock.after(self.BREAK + 2.5, self.unplug)
+        self.clock.after(self.BREAK + 5, lambda: self.draw(self.page(2)))
+        self.clock.after(self.REPAIR, self.plug)
+        self.assert_recovers("write failed", "could not open port")
+
+    def test_display_hangs(self):
+        """It takes no more data until its watchdog restarts it."""
+        self.clock.after(self.BREAK, lambda: self.draw(self.noise(1)))
+        self.clock.after(self.BREAK + 0.3, lambda: setattr(self.line, "hang", True))
+        self.clock.after(self.BREAK + 5, lambda: self.draw(self.page(2)))
+        self.clock.after(self.REPAIR, self.unplug)
+        self.clock.after(self.REPAIR + 0.5, self.plug)
+        self.assert_recovers("Write timeout", "write failed")
+
+    def test_answers_stop(self):
+        self.clock.after(self.BREAK, lambda: setattr(self.line, "mute", True))
+        self.clock.after(self.BREAK + 5, lambda: self.draw(self.page(2)))
+        self.clock.after(self.REPAIR, lambda: setattr(self.line, "mute", False))
+        self.assert_recovers("no answer", within=6)
+
+    def test_garbage_instead_of_answers(self):
+        rng = random.Random(2)
+        garbage = iter(lambda: rng.randrange(256), None)
+        self.clock.after(self.BREAK, lambda: setattr(self.line, "garbage", garbage))
+        self.clock.after(self.BREAK + 5, lambda: self.draw(self.page(2)))
+        self.clock.after(self.REPAIR, lambda: setattr(self.line, "garbage", None))
+        self.assert_recovers("Mel007Error")
+
+    def test_no_picture_arrives(self):
+        """PING works, but every picture fails, for two reasons in turn."""
+        blit, status = self.sim._blit, itertools.cycle((3, 4))
+        repaired = self.clock.now + self.REPAIR
+        self.sim._blit = lambda *args: \
+            blit(*args) if self.clock.now > repaired else next(status)
+        self.run_bridge(self.REPAIR + 3)
+        self.assert_shown()
+        self.assert_logged(["bad arguments", "overflow"], connections=1)
+
+    def test_each_outage_is_logged(self):
+        """Once it works again, the same error is news again."""
+        for when in (3, 13):
+            self.clock.after(when, self.unplug)
+            self.clock.after(when + 5, self.plug)
+        self.run_bridge(21)
+        self.assert_shown()
+        self.assertEqual(sum("could not open port" in line for line in self.logs), 2)
+
+    def test_display_comes_back_in_the_bootloader(self):
+        """The bridge starts the firmware; the port goes away once more."""
+        def plug():
+            self.sim.bootloader = True
+            self.plug()
+
+        self.sim.aprom[:3000] = base.UpdateTest.image(3000)
+        self.clock.after(self.BREAK, self.unplug)
+        self.clock.after(self.REPAIR, plug)
+        self.assert_recovers("write failed", "could not open port")
+        self.assertEqual(sum("waiting in the bootloader" in line for line in self.logs), 1)
+
+    def test_x_server_gone(self):
+        self.clock.after(self.BREAK, self.stop_x)
+        self.clock.after(self.REPAIR, lambda: self.start_x(self.page(2)))
+        self.assert_recovers("No such file")
+
+    def test_xvfb_restarts(self):
+        """Its file is replaced; there is not even an error to wait after."""
+        self.clock.after(self.BREAK, lambda: self.start_x(self.page(2)))
+        self.clock.after(self.BREAK + 1, self.assert_shown)
+        self.assert_recovers()
+        self.assertIn("Xvfb restarted, reopening", self.logs)
+
+    def test_xvfb_restarts_in_portrait(self):
+        """Only then its size fits the rotation."""
+        def portrait():
+            self.start_x(np.rot90(self.page(2)).copy())
+            self.picture = self.page(2)
+
+        self.clock.after(self.BREAK, portrait)
+        self.run_bridge(self.BREAK + 3, "--rotate", "90")
+        self.assert_shown()
+        self.assertEqual(sum("warning: rotation 90" in line for line in self.logs), 1)
+
+    def test_xvfb_starts_slowly(self):
+        """Its file is there before the contents."""
+        def unfinished():
+            self.stop_x()
+            with open(self.fb_path, "wb") as f:
+                f.write(bytes(50))
+
+        self.clock.after(self.BREAK, unfinished)
+        self.clock.after(self.REPAIR, lambda: self.start_x(self.page(2)))
+        self.assert_recovers("shorter than a header")
+
+    def test_x_server_killed(self):
+        """kill -9 leaves the file, only the connection for the clicks is
+        lost. The next touch notices that."""
+        def tap(when):
+            self.clock.after(when, lambda: setattr(self, "finger", (2000, 2000)))
+            self.clock.after(when + 0.2, lambda: setattr(self, "finger", None))
+
+        self.clock.after(self.BREAK, self.x.stop)
+        tap(self.BREAK + 1)
+        self.clock.after(self.REPAIR, self.x.start)
+        self.clock.after(self.REPAIR, lambda: self.draw(self.page(2)))
+        tap(self.REPAIR + 3)
+        self.assert_recovers("X server: ", "X server :99: ", within=4)
+        self.assertEqual([click[0] for click in self.x.clicks], ["down", "up"])
+
+    def test_xdotool_instead_of_xlib(self):
+        """Said once, not at every attempt."""
+        self.stop_x()
+        self.clock.after(9, lambda: self.start_x(self.page(2)))
+        with mock.patch.dict(sys.modules, Xlib=None):
+            self.run_bridge(12)
+        self.assert_shown()
+        self.assertEqual(self.logs.count("python3-xlib missing, using xdotool"), 1)
+
+    def test_anything_at_any_time(self):
+        """Faults on top of each other. No matter what happened: once all is
+        repaired, the bridge finds back."""
+        self.random_faults(seed=1, rounds=5)
+
+    def random_faults(self, seed, rounds):
+        rng = random.Random(seed)
+
+        def garbage(on):
+            self.line.garbage = iter(lambda: rng.randrange(256), None) if on else None
+
+        def stop_x():
+            if os.path.exists(self.fb_path):
+                self.stop_x()
+
+        def draw():
+            if os.path.exists(self.fb_path):
+                self.draw(rng.choice((self.page, self.noise))(rng.randrange(1000)))
+
+        events = [self.unplug, self.plug, self.x.stop, self.x.start, stop_x, draw, draw,
+                  lambda: self.start_x(self.page(rng.randrange(1000))),
+                  lambda: setattr(self.line, "hang", True),
+                  lambda: setattr(self.line, "mute", rng.random() < 0.5),
+                  lambda: garbage(rng.random() < 0.5),
+                  lambda: setattr(self, "finger", (2000, rng.randrange(1000, 3000))),
+                  lambda: setattr(self, "finger", None)]
+        for _ in range(rounds):
+            for _ in range(20):
+                self.clock.after(rng.uniform(0, 30), rng.choice(events))
+            for repair in (lambda: setattr(self.line, "mute", False), lambda: garbage(False),
+                           self.plug, lambda: self.start_x(self.page(0))):
+                self.clock.after(30, repair)
+            self.run_bridge(30 + 10)
+            self.assert_shown()
 
 
 if __name__ == "__main__":

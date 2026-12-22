@@ -498,7 +498,6 @@ def make_pointer(kind, display):
     try:
         return XTestPointer(display)
     except ImportError:
-        log("python3-xlib missing, using xdotool")
         return XdotoolPointer(display)
 
 
@@ -575,9 +574,9 @@ def open_display(port):
                                      "update (pi/mel007_flash.sh)" % name)
             try:
                 name = dev.run_firmware()
-            except mh.Mel007Error:
-                raise mh.Mel007Error("%s: no valid firmware, flash one with "
-                                     "pi/mel007_flash.sh" % name)
+            except mh.Mel007Error as e:
+                raise mh.Mel007Error("%s: no valid firmware (%s), flash one with "
+                                     "pi/mel007_flash.sh" % (name, e)) from e
             log("display was waiting in the bootloader, started %s" % name)
     except BaseException:
         dev.close()
@@ -585,43 +584,57 @@ def open_display(port):
     return dev, name
 
 
-def cmd_run(args):
+def show_screen(args, cal, connected, should_stop):
+    """Opens the display, the Xvfb file and the pointer and shows the X
+    screen until something fails, Xvfb has a new file or should_stop() says
+    so. Calls connected() when the display shows the first whole picture."""
+    fb_path = os.path.join(args.fbdir, "Xvfb_screen0")
+    dev = fb = pointer = None
+    try:
+        dev, name = open_display(args.port)
+        fb = XwdFramebuffer(fb_path)
+        pointer = make_pointer(args.pointer, args.display)
+        bridge = Bridge(dev, fb, TouchFilter(cal), pointer, max_fps=args.fps,
+                        rotate=args.rotate)
+        bridge.update()
+        connected()
+        log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
+                                     " (no BLIT_PAL: update to 0.3.3+ for faster pages)"))
+        log("framebuffer: %s, %dx%d, %d bpp, rotation %d" % (
+            fb_path, fb.width, fb.height, fb.bpp, args.rotate))
+        if (fb.width, fb.height) != x_size(args.rotate):
+            log("warning: rotation %d needs an X screen of %dx%d "
+                "(MEL007_SIZE in /etc/default/mel007)" % ((args.rotate,) + x_size(args.rotate)))
+        if args.pointer == "auto" and isinstance(pointer, XdotoolPointer):
+            log("python3-xlib missing, using xdotool")
+        bridge.loop(should_stop=lambda: should_stop() or fb.replaced())
+        if not should_stop():
+            log("Xvfb restarted, reopening")
+    finally:
+        for obj in (pointer, fb, dev):
+            if obj is not None:
+                obj.close()
+
+
+def cmd_run(args, should_stop=lambda: False):
+    """The service: whatever happens to the display, its cable or the X
+    server, it starts over until everything works again. should_stop() is
+    for the tests."""
     cal, calibrated = Calibration.load(args.calibration)
     if not calibrated:
         log("no calibration in %s, using a guess (run 'calibrate')" % args.calibration)
-    fb_path = os.path.join(args.fbdir, "Xvfb_screen0")
-    last_error = None
-    while True:
-        dev = fb = pointer = None
+    known = set()               # errors since the last time it worked
+    while not should_stop():
         try:
-            dev, name = open_display(args.port)
-            log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
-                                         " (no BLIT_PAL: update to 0.3.3+ for faster pages)"))
-            fb = XwdFramebuffer(fb_path)
-            log("framebuffer: %s, %dx%d, %d bpp, rotation %d" % (
-                fb_path, fb.width, fb.height, fb.bpp, args.rotate))
-            if (fb.width, fb.height) != x_size(args.rotate):
-                log("warning: rotation %d needs an X screen of %dx%d "
-                    "(MEL007_SIZE in /etc/default/mel007)" % ((args.rotate,) + x_size(args.rotate)))
-            pointer = make_pointer(args.pointer, args.display)
-            bridge = Bridge(dev, fb, TouchFilter(cal), pointer, max_fps=args.fps,
-                            rotate=args.rotate)
-            last_error = None
-            bridge.loop(should_stop=fb.replaced)
-            log("Xvfb restarted, reopening")
+            show_screen(args, cal, known.clear, should_stop)
         except PORT_ERRORS + (ValueError, RuntimeError) as e:
             msg = "%s: %s" % (type(e).__name__, e)
-            if msg != last_error:           # do not fill the journal
+            if msg not in known:            # do not fill the journal
                 log(msg + "; retrying every 2 s")
-                last_error = msg
+                known.add(msg)
+            # the port is closed by now: a display that was unplugged can
+            # come back under its old name
             time.sleep(2)
-        finally:
-            for obj in (pointer, dev, fb):
-                if obj is not None:
-                    try:
-                        obj.close()
-                    except PORT_ERRORS:
-                        pass
 
 
 class ArraySource:
@@ -744,7 +757,7 @@ def cmd_calibrate(args):
         dev.close()
 
 
-def main(argv=None):
+def make_parser():
     p = argparse.ArgumentParser(description="MEL007 display as KlipperScreen screen")
     p.add_argument("command", choices=("run", "calibrate", "pattern"))
     p.add_argument("--port", default="/dev/mel007",
@@ -758,7 +771,11 @@ def main(argv=None):
     p.add_argument("--rotate", type=int, choices=ROTATIONS, default=0,
                    help="turn the picture clockwise by this many degrees; 90 "
                         "and 270 need a portrait X screen (320x480)")
-    args = p.parse_args(argv)
+    return p
+
+
+def main(argv=None):
+    args = make_parser().parse_args(argv)
     {"run": cmd_run, "calibrate": cmd_calibrate, "pattern": cmd_pattern}[args.command](args)
     return 0
 
