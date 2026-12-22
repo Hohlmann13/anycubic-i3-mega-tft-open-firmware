@@ -5,21 +5,26 @@
 #   make                                 all images into build/
 #   make VERSION="MEL007-FW 0.4.1-dev"   stamp another version string
 #   make CROSS=/opt/arm/bin/arm-none-eabi-
+#   make EXTRA=-Werror                   more compiler flags
+#   make analyze                         static analysis, stops at a finding
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 CROSS   ?= arm-none-eabi-
 CC      := $(CROSS)gcc
 OBJCOPY := $(CROSS)objcopy
+EXTRA   ?=
 B       := build
 
 CFLAGS := -mcpu=cortex-m0 -mthumb -Os -ffreestanding -nostdlib \
           -ffunction-sections -fdata-sections -fno-tree-loop-distribute-patterns \
-          -Wl,--gc-sections -Wall -Wextra -g -include $(B)/fw_version.h
+          -Wl,--gc-sections -Wall -Wextra -g -include $(B)/fw_version.h $(EXTRA)
 
 FW_SRC       := startup.c main.c clock.c panel.c usb_cdc.c
 BOOT_SRC     := startup.c boot.c clock.c panel.c
 BOOT_USB_SRC := startup.c boot.c clock.c usb_cdc.c
+BOOT_DEF     := -DNO_IRQ_VECTORS
+BOOT_USB_DEF := -DNO_IRQ_VECTORS -DBOOT_USB -DUSB_POLLED
 HEADERS      := $(wildcard *.h)
 
 all: $(B)/mel007.bin $(B)/boot.bin $(B)/boot_usb.bin $(B)/ramtest.elf
@@ -41,17 +46,16 @@ $(B)/mel007.elf: $(FW_SRC) $(HEADERS) flash.ld $(B)/fw_version.h
 
 # boot.bin: UART (J1) only, shows a progress bar on the screen.
 $(B)/boot.elf: $(BOOT_SRC) $(HEADERS) boot.ld $(B)/fw_version.h
-	$(CC) $(CFLAGS) -DNO_IRQ_VECTORS -T boot.ld -o $@ $(BOOT_SRC) -lgcc
+	$(CC) $(CFLAGS) $(BOOT_DEF) -T boot.ld -o $@ $(BOOT_SRC) -lgcc
 
 # boot_usb.bin: UART and USB, the recommended bootloader. -flto makes the
 # rescue code (finger at power-on) fit into the 4 KB.
 $(B)/boot_usb.elf: $(BOOT_USB_SRC) $(HEADERS) boot.ld $(B)/fw_version.h
-	$(CC) $(CFLAGS) -DNO_IRQ_VECTORS -DBOOT_USB -DUSB_POLLED -flto \
-	    -T boot.ld -o $@ $(BOOT_USB_SRC) -lgcc
+	$(CC) $(CFLAGS) $(BOOT_USB_DEF) -flto -T boot.ld -o $@ $(BOOT_USB_SRC) -lgcc
 
 $(B)/ramtest.elf: ramtest.c ram.ld | $(B)
 	$(CC) -mcpu=cortex-m0 -mthumb -Os -ffreestanding -nostdlib -Wall -Wextra \
-	    -T ram.ld -o $@ ramtest.c
+	    $(EXTRA) -T ram.ld -o $@ ramtest.c
 
 $(B)/%.bin: $(B)/%.elf
 	$(OBJCOPY) -O binary $< $@
@@ -59,8 +63,17 @@ $(B)/%.bin: $(B)/%.elf
 $(B):
 	mkdir -p $@
 
+# Every file with the defines of each image it is part of. The compiler has to
+# go as far as the assembler code for the analysis, nobody needs the result.
+ANALYZE := $(CC) $(CFLAGS) -fanalyzer -Werror -S -o /dev/null
+
+analyze: $(B)/fw_version.h
+	for f in $(FW_SRC) ramtest.c; do $(ANALYZE) $$f || exit 1; done
+	for f in $(BOOT_SRC); do $(ANALYZE) $(BOOT_DEF) $$f || exit 1; done
+	for f in $(BOOT_USB_SRC); do $(ANALYZE) $(BOOT_USB_DEF) $$f || exit 1; done
+
 clean:
 	rm -rf $(B)
 
 FORCE:
-.PHONY: all clean FORCE
+.PHONY: all analyze clean FORCE

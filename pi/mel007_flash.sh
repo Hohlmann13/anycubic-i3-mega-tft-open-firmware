@@ -6,6 +6,7 @@
 set -e
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IMAGE="${1:?usage: mel007_flash.sh <firmware.bin> [port]}"
+# shellcheck source=/dev/null  # written by install_mel007.sh, only there on the Pi
 [ -f /etc/default/mel007 ] && . /etc/default/mel007
 PORT="${2:-${MEL007_PORT:-/dev/mel007}}"
 
