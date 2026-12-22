@@ -187,11 +187,11 @@ class Mel007:
     def _wait_for(self, bootloader, timeout=10.0):
         """After the display restarts, opens the port again and pings until
         the firmware (or the bootloader) answers."""
-        end = time.time() + timeout
+        end = time.monotonic() + timeout
         saved = self.ser.timeout
         self._set_timeout(0.5)
         try:
-            while time.time() < end:
+            while time.monotonic() < end:
                 try:
                     if not self.ser.is_open:
                         self._open()
@@ -213,11 +213,11 @@ class Mel007:
         300 ms on J1 and stays if a byte arrives. Pings without pause; switch
         the display off and on meanwhile. Only over J1: USB is not up yet
         in those 300 ms."""
-        end = time.time() + timeout
+        end = time.monotonic() + timeout
         saved = self.ser.timeout
         self._set_timeout(0.05)
         try:
-            while time.time() < end:
+            while time.monotonic() < end:
                 self.ser.reset_input_buffer()
                 try:
                     name, flags = self.ping_raw()
@@ -371,8 +371,8 @@ def main():
         elif cmd == "demo":
             demo(d)
         elif cmd == "touch":
-            end = time.time() + float(sys.argv[3] if len(sys.argv) > 3 else 10)
-            while time.time() < end:
+            end = time.monotonic() + float(sys.argv[3] if len(sys.argv) > 3 else 10)
+            while time.monotonic() < end:
                 pressed, a, b = d.touch()
                 if pressed:
                     print("pressed a=%4d b=%4d" % (a, b))

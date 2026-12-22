@@ -633,9 +633,9 @@ def _cross(dev, x, y, color):
 def wait_tap(dev, timeout=30.0, poll=0.02):
     """Waits for a press, returns the median raw reading while pressed,
     then waits for the release."""
-    end = time.time() + timeout
+    end = time.monotonic() + timeout
     samples, run = [], 0
-    while time.time() < end:
+    while time.monotonic() < end:
         pressed, a, b = dev.touch()
         if pressed:
             run += 1
@@ -649,7 +649,7 @@ def wait_tap(dev, timeout=30.0, poll=0.02):
     if len(samples) < 2:
         return None
     misses = 0
-    while misses < 5 and time.time() < end + 5:
+    while misses < 5 and time.monotonic() < end + 5:
         misses = misses + 1 if not dev.touch()[0] else 0
         time.sleep(poll)
     return (float(np.median([s[0] for s in samples])),
@@ -684,8 +684,8 @@ def cmd_calibrate(args):
         dev.fill(0, 0, WIDTH, HEIGHT, 0x0000)
         dev.text(20, 10, "FEHLER MAX %.0f PX. MALEN 15 S" % max(err), 2, 0x07E0)
         f = TouchFilter(cal)
-        end = time.time() + 15
-        while time.time() < end:
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
             for kind, x, y in f.feed(*dev.touch()):
                 if kind != "up":
                     dev.fill(max(0, x - 1), max(0, y - 1), 3, 3, 0xF800)

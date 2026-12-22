@@ -34,6 +34,13 @@ class EventClock(base.FakeClock):
     def __init__(self):
         super().__init__()
         self.events = []
+        self.wrong_by = 0               # wall clock, until the network sets it
+
+    def time(self):
+        return self.now + self.wrong_by
+
+    def set_right(self):
+        self.wrong_by = 1e8
 
     def after(self, seconds, what):
         self.events.append((self.now + seconds, len(self.events), what))
@@ -309,6 +316,21 @@ class PortTest(LineTest):
                 dev.flash_firmware(image, log=lambda s: None)
                 dev.close()
                 self.assertEqual(self.line.number, 0)
+
+    def test_clock_is_set_while_waiting(self):
+        """A Pi starts with a wrong clock and sets it when the network is up."""
+        dev = mh.Mel007("/dev/mel007")
+        self.clock.after(0.31, self.clock.set_right)
+        self.assertEqual(dev.enter_bootloader(), self.sim.bl_name)
+        self.clock.wrong_by = 0
+        self.clock.after(0.6, self.clock.set_right)
+        self.sim.aprom[:3000] = base.UpdateTest.image(3000)
+        self.assertEqual(dev.run_firmware(), self.sim.fw_name)
+        self.clock.wrong_by = 0
+        self.sim.touch_script = iter([(False, 0, 0)] * 100 + [(True, 1000, 2000)] * 10)
+        self.clock.after(1, self.clock.set_right)
+        self.assertEqual(ms.wait_tap(dev), (1000, 2000))
+        self.assertEqual(self.clock.wrong_by, 1e8)
 
 
 if __name__ == "__main__":
