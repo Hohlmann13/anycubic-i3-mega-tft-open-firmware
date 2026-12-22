@@ -1,5 +1,5 @@
 # Offline tests for the sounds: pi/mel007_moonraker.py against a simulated
-# Moonraker. No Klipper needed.
+# Moonraker and the simulated display. No Klipper needed.
 #
 #   python -m unittest discover -s tests -v
 import json
@@ -14,9 +14,12 @@ import unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
 sys.path.insert(0, os.path.join(ROOT, "pi"))
 
+import mel007_host as mh        # noqa: E402
 import mel007_moonraker as mm   # noqa: E402
+from mel007_sim import Mel007Sim  # noqa: E402
 
 IDENTIFY = "server.connection.identify"
 REGISTER = "connection.register_remote_method"
@@ -720,6 +723,199 @@ class ConnectUnixTest(unittest.TestCase):
     def test_system_without_unix_sockets(self):
         with mock.patch.object(mm, "socket", types.SimpleNamespace()):
             self.assertRaisesRegex(OSError, "no Unix sockets", mm.connect_unix, "~/x")
+
+
+class TonesTest(unittest.TestCase):
+    def setUp(self):
+        self.log, self.clock = [], Clock()
+        self.tones = self.make(clicks=True, tunes=True)
+        self.tones.reset(True)
+
+    def make(self, **kw):
+        return mm.Tones(log=self.log.append, clock=self.clock, **kw)
+
+    def beep(self, *tones):
+        for ms, hz in tones:
+            self.tones.event("beep", {"duration": ms, "frequency": hz})
+
+    def play(self, seconds=20, turn=20):
+        """The loop of the bridge: returns (start in ms, ms, Hz) of each tone."""
+        begin, played = self.clock.ms, []
+        while self.clock.ms < begin + 1000 * seconds:
+            tone = self.tones.next()
+            if tone:
+                played.append((self.clock.ms - begin,) + tone)
+            self.clock.ms += turn
+        return played
+
+    def sounds(self, seconds=20):
+        return [tone[1:] for tone in self.play(seconds)]
+
+    def test_one_after_the_other(self):
+        tones = [(200, 440), (200, 440), (5, 880), (2000, 100), (33, 5000), (100, 1000)]
+        for turn in (1, 5, 20, 70):
+            with self.subTest(turn=turn):
+                self.beep(*tones)
+                played = self.play(turn=turn)
+                self.assertEqual([tone[1:] for tone in played], tones)
+                self.assertEqual(played[0][0], 0)
+                for i in range(1, len(played)):
+                    silence = played[i][0] - (played[i - 1][0] + played[i - 1][1])
+                    self.assertGreaterEqual(silence, 5)
+                    self.assertLessEqual(silence, 15 + turn)
+
+    def test_tone_that_comes_while_another_plays(self):
+        self.beep((500, 440))
+        self.assertEqual(self.sounds(0.1), [(500, 440)])
+        self.beep((100, 880))
+        self.assertEqual(self.sounds(0.38), [])
+        self.assertEqual(self.sounds(0.1), [(100, 880)])
+
+    def test_pauses(self):
+        """The display must not get them: for it, 0 Hz means 2700 Hz."""
+        self.beep((100, 440), (300, 0), (100, 880), (50, -1), (5000, 0), (100, 1000))
+        played = self.play(turn=1)
+        self.assertEqual([tone[1:] for tone in played], [(100, 440), (100, 880), (100, 1000)])
+        first, second, third = (tone[0] for tone in played)
+        self.assertTrue(410 <= second - first <= 430, second - first)
+        self.assertTrue(2160 <= third - second <= 2190, third - second)
+
+    def test_values(self):
+        inf, nan = float("inf"), float("nan")
+        for params, expected in (
+                ({"frequency": 440, "duration": 200}, [(200, 440)]),
+                ({}, [(100, 1000)]),
+                ({"frequency": 440}, [(100, 440)]),
+                ({"duration": 50}, [(50, 1000)]),
+                ({"frequency": 440.7, "duration": 99.9}, [(99, 440)]),
+                ({"frequency": "440", "duration": " 200.5"}, [(200, 440)]),
+                ({"frequency": 440, "duration": 200, "volume": 5}, [(200, 440)]),
+                ({"frequency": 1, "duration": 0.1}, [(1, 100)]),
+                ({"frequency": 5001, "duration": 2001}, [(2000, 5000)]),
+                ({"frequency": 1e300, "duration": inf}, [(2000, 5000)]),
+                ({"duration": 0}, []),
+                ({"duration": -100}, []),
+                ({"duration": nan}, []),
+                ({"frequency": nan}, []),
+                ({"frequency": -inf}, [])):
+            with self.subTest(params=params):
+                self.tones.event("beep", params)
+                sounds = self.sounds(3)
+                self.assertEqual(sounds, expected)
+                self.assertTrue(all(isinstance(v, int) for tone in sounds for v in tone))
+        self.assertEqual(self.log, [])
+
+    def test_wrong_parameters(self):
+        for params in (None, [], [440, 200], "440", 5, {"frequency": None}, {"frequency": "la"},
+                       {"duration": [1]}, {"duration": {}}, {"frequency": 10 ** 400}):
+            with self.subTest(params=str(params)[:40]):
+                self.log.clear()
+                self.tones.event("beep", params)
+                self.tones.event("beep", params)
+                self.assertEqual(self.sounds(1), [])
+                self.assertEqual(len(self.log), 1)
+                self.assertLess(len(self.log[0]), 130)
+        self.beep((100, 440))
+        self.assertEqual(self.sounds(1), [(100, 440)])
+
+    def test_too_many_tones(self):
+        tones = [(10, 1000 + i) for i in range(200)]
+        for _ in range(2):
+            self.beep(*tones)
+            self.assertEqual(self.sounds(), tones[:64])
+            self.assertEqual(self.log, ["more than 64 tones are waiting, the rest is dropped"])
+
+    def test_new_connection_to_the_display(self):
+        self.beep((2000, 440), (100, 880), (100, 0), (100, 990))
+        self.assertEqual(self.sounds(0.1), [(2000, 440)])
+        self.tones.reset(True)
+        self.assertEqual(self.sounds(5), [])        # not played late
+        self.beep((2000, 440))
+        self.assertEqual(self.sounds(0.1), [(2000, 440)])
+        self.tones.reset(True)
+        self.beep((100, 880))                       # does not wait for the old one
+        self.assertEqual(self.play(1), [(0, 100, 880)])
+
+    def test_silent_without_a_suitable_display(self):
+        """Before the first connection, and with a firmware that would stop the
+        picture for every tone."""
+        self.tones = self.make(clicks=True, tunes=True)
+        for _ in range(2):
+            self.beep(*[(100, 440)] * 100)
+            self.tones.event("complete", {})
+            self.tones.click()
+            self.assertEqual(self.sounds(), [])
+            self.tones.reset(False)
+        self.tones.reset(True)
+        self.assertEqual(self.sounds(), [])
+        self.beep((100, 440))
+        self.assertEqual(self.sounds(), [(100, 440)])
+        self.assertEqual(self.log, [])
+
+    def test_clicks(self):
+        self.tones.click()
+        self.tones.click()                          # the first one still waits
+        self.assertEqual(self.sounds(0.1), [mm.CLICK])
+        self.beep((100, 440), (100, 0), (100, 880))
+        self.tones.click()                          # a tone is waiting
+        self.assertEqual(self.sounds(0.02), [(100, 440)])
+        self.tones.click()                          # it plays
+        self.assertEqual(self.sounds(0.12), [])
+        self.tones.click()                          # the pause
+        self.assertEqual(self.sounds(0.12), [(100, 880)])
+        self.tones.click()                          # the last tone plays
+        self.assertEqual(self.sounds(1), [])
+        self.tones.click()
+        self.assertEqual(self.sounds(0.1), [mm.CLICK])
+
+    def test_tunes(self):
+        for kind in ("complete", "failed"):
+            self.tones.event(kind, {})
+            tune = self.sounds()
+            self.assertEqual(tune, list(mm.TUNES[kind]))
+            hz = [tone[1] for tone in tune]
+            self.assertEqual(hz, sorted(set(hz), reverse=kind == "failed"))
+            self.assertLess(sum(tone[0] for tone in tune), mm.MAX_MS)
+            self.assertTrue(all(mm.MIN_HZ <= f <= mm.MAX_HZ for f in hz))
+
+    def test_options_are_off(self):
+        self.tones = self.make()
+        self.tones.reset(True)
+        self.tones.click()
+        self.tones.event("complete", {})
+        self.tones.event("failed", {})
+        self.assertEqual(self.sounds(), [])
+        self.beep((100, 440))                       # macros need no option
+        self.assertEqual(self.sounds(), [(100, 440)])
+
+
+class BridgeTest(ClientCase):
+    """Everything together, as in the docstring of the module."""
+
+    def on_event(self, kind, params):
+        self.tones.event(kind, params)
+        super().on_event(kind, params)
+
+    def test_from_the_macro_to_the_display(self):
+        display, clock = Mel007Sim(), Clock()
+        dev = mh.Mel007(None, ser=display)
+        self.tones = mm.Tones(clicks=True, tunes=True, clock=clock)
+        self.start()
+        self.tones.reset(True)
+        self.moonraker.call(frequency=440, duration=200)
+        self.moonraker.call(frequency=0, duration=100)
+        self.moonraker.call(frequency=20000, duration=60000)
+        self.assertEqual(self.run_steps("printing complete"), "beep beep beep complete")
+        for _ in range(500):
+            tone = self.tones.next()
+            if tone:
+                dev.beep(*tone)
+            clock.ms += 20
+        self.tones.click()
+        dev.beep(*self.tones.next())
+        # (100, 1000) is the last beep of new_events()
+        self.assertEqual(display.beeps, [(200, 440), (2000, 5000), *mm.TUNES["complete"],
+                                         (100, 1000), mm.CLICK])
 
 
 if __name__ == "__main__":

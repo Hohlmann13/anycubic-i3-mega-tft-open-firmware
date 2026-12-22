@@ -7,10 +7,19 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 """What the bridge has to do:
 
-    moonraker = MoonrakerClient(DEFAULT_SOCKET, on_event, log=log)
+    tones = Tones(clicks=True, tunes=True, log=log)
+    moonraker = MoonrakerClient(DEFAULT_SOCKET, tones.event, log=log)
     moonraker.start()               # once: it connects again by itself
+
+    tones.reset(dev.tone)           # after each connection to the display
+    tones.click()                   # when a finger touches the screen
+    tone = tones.next()             # on each turn of the loop
+    if tone:
+        dev.beep(*tone)             # (ms, Hz); the display answers at once
+
     moonraker.stop()                # at the end
 """
+import collections
 import json
 import os
 import socket
@@ -30,6 +39,16 @@ ANSWER_TIMEOUT = 30             # s; Moonraker itself gives Klipper up to 20 s
 RETRY_MIN, RETRY_MAX = 5, 30
 CANCEL_TIME = 30                # s from an error to the end of CANCEL_PRINT
 NEVER = float("-inf")           # a time that is not close to any other
+
+MAX_TONES = 64                  # that wait to be played
+MAX_MS = 2000                   # limits of the display, see docs/protocol.md
+MIN_HZ, MAX_HZ = 100, 5000
+GAP = 0.01                      # s of silence between two tones
+CLICK = (10, 2700)              # (ms, Hz)
+TUNES = {
+    "complete": ((100, 1568), (100, 2093), (100, 2637), (300, 3136)),
+    "failed": ((300, 2093), (300, 1568), (700, 1047)),
+}
 
 
 def changes_only(log):
@@ -57,6 +76,10 @@ def dig(data, *keys):
         except (LookupError, TypeError):
             return None
     return data
+
+
+def clamp(value, low, high):
+    return int(max(low, min(high, value)))
 
 
 def connect_unix(path):
@@ -283,3 +306,71 @@ class MoonrakerClient:
     def _failed(self):
         self._error_at = self._cancelled_at = NEVER     # used up
         self._on_event("failed", {})
+
+
+class Tones:
+    """Decides what the display plays, and when: one tone after the other,
+    because the display drops a running tone when the next one arrives. Has no
+    thread and never waits; the bridge asks next() on every turn of its loop.
+
+    event() may be called by another thread. That needs no lock: a deque
+    allows adding from any thread, and only the bridge takes tones out."""
+
+    def __init__(self, clicks=False, tunes=False, log=print, clock=time.monotonic):
+        self._clicks, self._tunes = clicks, tunes
+        self._say, self._clock = changes_only(log), clock
+        self._on = False
+        self._queue = collections.deque()   # (ms, Hz), 0 Hz is a pause
+        self._free_at = 0                   # when the last tone has ended
+
+    def reset(self, on):
+        """A new connection to the display: tones from before would come too
+        late. on: the display plays in the background (FLAG_TONE); without
+        that every tone would hold up the picture, so there are none."""
+        self._on = bool(on)
+        self._queue.clear()
+        self._free_at = 0
+
+    def next(self):
+        """The tone to start now as (ms, Hz), or None."""
+        if not self._queue:                 # nearly always: must cost nothing
+            return None
+        now = self._clock()
+        if now < self._free_at:
+            return None
+        ms, hz = self._queue.popleft()
+        self._free_at = now + ms / 1000 + GAP
+        return (ms, hz) if hz else None     # a pause only takes its time
+
+    def click(self):
+        """The screen was touched. No click while something else plays."""
+        if self._clicks and not self._queue and self._clock() >= self._free_at:
+            self._add(*CLICK)
+
+    def event(self, kind, params):
+        """What MoonrakerClient reports."""
+        if kind == "beep":
+            self._beep(params)
+        elif self._tunes:
+            for tone in TUNES[kind]:
+                self._add(*tone)
+
+    def _beep(self, params):
+        """Parameters of METHOD: frequency in Hz (0 or less is a pause, as with
+        M300 S0 in Marlin) and duration in ms, both optional."""
+        try:
+            hz = float(params.get("frequency", 1000))
+            ms = float(params.get("duration", 100))
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            self._say("beep ignored, wrong parameters: %.80r" % (params,))
+            return
+        if ms > 0:
+            self._add(clamp(ms, 1, MAX_MS), clamp(hz, MIN_HZ, MAX_HZ) if hz > 0 else 0)
+
+    def _add(self, ms, hz):
+        if not self._on:
+            return
+        if len(self._queue) < MAX_TONES:
+            self._queue.append((ms, hz))
+        else:
+            self._say("more than %d tones are waiting, the rest is dropped" % MAX_TONES)
