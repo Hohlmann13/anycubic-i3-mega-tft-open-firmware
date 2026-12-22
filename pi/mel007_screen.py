@@ -822,8 +822,9 @@ def cmd_calibrate(args):
         end = time.monotonic() + 15
         while time.monotonic() < end:
             for kind, x, y in f.feed(*dev.touch()):
-                if kind != "up":
-                    dev.fill(max(0, x - 1), max(0, y - 1), 3, 3, 0xF800)
+                if kind != "up":        # the dot has to stay on the screen
+                    dev.fill(min(max(x - 1, 0), WIDTH - 3),
+                             min(max(y - 1, 0), HEIGHT - 3), 3, 3, 0xF800)
             time.sleep(0.02)
     finally:
         dev.close()

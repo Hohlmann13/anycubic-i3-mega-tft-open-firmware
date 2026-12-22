@@ -599,7 +599,8 @@ class TextTest(unittest.TestCase):
         self.assert_texts("MEL007 TEST PATTERN")
 
     def test_calibrate(self):
-        taps = [TouchTest.panel(x, y) for x, y in ms.CAL_POINTS + [(100, 200)]]
+        dots = [(100, 200), (0, 0), (W - 1, 0), (0, H - 1), (W - 1, H - 1)]
+        taps = [TouchTest.panel(x, y) for x, y in ms.CAL_POINTS + dots]
         self.sim.touch_script = iter(
             [s for a, b in taps for s in [(True, int(a), int(b))] * 8 + [(False, 0, 0)] * 8])
         with tempfile.TemporaryDirectory() as d:
@@ -608,7 +609,8 @@ class TextTest(unittest.TestCase):
             self.assertTrue(ms.Calibration.load(path)[1])
         self.assert_texts(*["TAP THE CROSS (%d/5)" % i for i in range(1, 6)],
                           "MAX ERROR 0 PX. DRAW FOR 15 S")
-        self.assertEqual(self.sim.fb[200, 100], 0xF800)     # the finger draws
+        for x, y in dots:                   # the finger draws, also at the edge
+            self.assertEqual(self.sim.fb[y, x], 0xF800, (x, y))
 
 
 class FlashTest(unittest.TestCase):
