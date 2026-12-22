@@ -606,6 +606,7 @@ def conformance_cases():
         "BLIT half a pixel missing": [frame(blit, box + pixels[:-1])],
         "BLIT one pixel missing": [frame(blit, box + pixels[:-2])],
         "BLIT too many pixels": [frame(blit, box + pixels + b"12")],
+        "BLIT twice the pixels": [frame(blit, box + pixels + pixels[::-1])],
         "BLIT outside": [frame(blit, outside + pixels[:8])],
         "BLIT outside without pixels": [frame(blit, outside)],
         "BLIT no width": [frame(blit, rect(1, 1, 0, 5) + pixels[:10])],
@@ -615,6 +616,7 @@ def conformance_cases():
         "RLE without runs": [frame(rle, box)],
         "RLE too few pixels": [frame(rle, box + runs((60, 5), (39, 7)))],
         "RLE too many pixels": [frame(rle, box + runs((60, 5), (41, 7)))],
+        "RLE runs after the last pixel": [frame(rle, box + runs((60, 5), (40, 7), (256, 9), (1, 1)))],
         "RLE part of a run": [frame(rle, box + runs((60, 5), (40, 7)) + b"12")],
         "RLE outside": [frame(rle, outside + runs((4, 5)))],
         "RLE half a rectangle": [frame(rle, box[:5])],
@@ -633,7 +635,7 @@ def conformance_cases():
         "PAL half a repeat": [frame(pal, box + codes([1, 2, 3], 0, 0xC0))],
         "PAL no codes": [frame(pal, box + codes([1, 2, 3]))],
         "PAL too few pixels": [frame(pal, box + codes([1, 2, 3], 0, 0xC0, 97))],
-        "PAL too many pixels": [frame(pal, box + codes([1, 2, 3], 0, 0xC0, 99))],
+        "PAL too many pixels": [frame(pal, box + codes([1, 2, 3], 0, 1, 0xC0, 98))],
         "PAL no palette size": [frame(pal, box)],
         # the CRC of this frame is A5, like the first byte of the next one
         "PAL no palette size, CRC A5": [frame(pal, rect(30, 138, 10, 10)), PING],
@@ -697,13 +699,7 @@ def conformance_cases():
 _BLACK = chipsim.picture_crc(testpics.solid(0))
 _CLIP = ("the firmware leaves out letters that do not fit into the line and says how far it "
          "came, the model counts them all")
-_WRAP = "on the panel the rest starts again at the top of the rectangle, the model drops it"
 KNOWN_DIFFERENCES = {
-    "BLIT too many pixels": (_WRAP, ["03 03"], 0xBD34E21E),
-    "RLE too many pixels": (_WRAP, ["04 00"], 0x8FB19D6F),
-    "wrong CRC: RLE too many pixels": (_WRAP, ["04 01"], 0x8FB19D6F),
-    "PAL no such colour": ("the firmware draws a pixel of an old palette before it says status 3",
-                           ["0a 03"], 0x4B0C7AB3),
     "TEXT over the right edge": (_CLIP, ["08 00 dc 01"], 0xAB991D84),
     "TEXT right of the screen": (_CLIP, ["08 00 f4 01"], _BLACK),
     "TEXT at 65535": (_CLIP + " and raises struct.error", ["08 00 ff ff"], _BLACK),

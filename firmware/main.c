@@ -441,32 +441,43 @@ static int finish(uint16_t left, uint8_t *crc, int st)
 }
 
 /* The next three read the payload after the rectangle and the CRC, and
- * stream the pixels straight into the window on the panel. */
+ * stream the pixels straight into the window on the panel. At the end of the
+ * window the panel would start again at its top, so pixels that are too many
+ * are not drawn. */
 
 static int blit_raw(uint16_t len, uint32_t pixels, uint8_t *crc)
 {
     int st = len == pixels * 2 ? ST_OK : ST_ARGS, lo, hi;
+    uint16_t extra = len > pixels * 2 ? len - pixels * 2 : 0;
 
-    for (; len >= 2; len -= 2) {
+    for (len -= extra; len >= 2; len -= 2) {
         if ((lo = rx_get()) < 0 || (hi = rx_get()) < 0)
             return ST_TIMEOUT;
         *crc = crc8(crc8(*crc, lo), hi);
         panel_pixel(lo | (hi << 8));
     }
-    return finish(len, crc, st);
+    return finish(len + extra, crc, st);
 }
 
-static int blit_rle(uint16_t len, uint8_t *crc)
+static int blit_rle(uint16_t len, uint32_t pixels, uint8_t *crc)
 {
-    int n, lo, hi;
+    int st = ST_OK, b, lo, hi;
 
     for (; len >= 3; len -= 3) {
-        if ((n = rx_get()) < 0 || (lo = rx_get()) < 0 || (hi = rx_get()) < 0)
+        if ((b = rx_get()) < 0 || (lo = rx_get()) < 0 || (hi = rx_get()) < 0)
             return ST_TIMEOUT;
-        *crc = crc8(crc8(crc8(*crc, n), lo), hi);
-        panel_repeat(lo | (hi << 8), (uint32_t)n + 1);
+        *crc = crc8(crc8(crc8(*crc, b), lo), hi);
+        uint32_t n = b + 1;
+        if (n > pixels) {
+            st = ST_ARGS;
+            n = pixels;
+        }
+        pixels -= n;
+        panel_repeat(lo | (hi << 8), n);
     }
-    return finish(len, crc, ST_OK);
+    if (len || pixels)
+        st = ST_ARGS;
+    return finish(len, crc, st);
 }
 
 /* BLIT_PAL: palette size (1, at most 128), palette (2 bytes per colour),
@@ -504,9 +515,11 @@ static int blit_pal(uint16_t len, uint32_t pixels, uint8_t *crc)
         len--;
         uint32_t n = 1;
         if (b < 0x80) {
-            if (b >= n_pal)
+            if (b >= n_pal) {
                 st = ST_ARGS;
-            last = pal[b & 0x7F];
+                break;
+            }
+            last = pal[b];
         } else if (b < 0xC0) {
             n = (b & 0x3F) + 1;
         } else if (b < 0xE0 && len >= 1) {
@@ -555,7 +568,7 @@ static int do_blit(uint8_t cmd, uint16_t len, uint8_t *crc)
     if (cmd == CMD_BLIT)
         st = blit_raw(len, pixels, crc);
     else if (cmd == CMD_BLIT_RLE)
-        st = blit_rle(len, crc);
+        st = blit_rle(len, pixels, crc);
     else
         st = blit_pal(len, pixels, crc);
     panel_end();

@@ -76,7 +76,7 @@ wrong CRC or a missing answer the host has to draw the whole screen again.
 | 0x01 | PING | – | version string, 0 byte, flags (below) |
 | 0x02 | FILL | x, y, w, h, colour (2 bytes each) | – |
 | 0x03 | BLIT | x, y, w, h (2 each), then w·h pixels RGB565 (2 bytes each, row by row) | – |
-| 0x04 | BLIT_RLE | x, y, w, h (2 each), then runs of 3 bytes: count−1 (1), colour (2) | – |
+| 0x04 | BLIT_RLE | x, y, w, h (2 each), then runs of 3 bytes: count−1 (1), colour (2); they must produce exactly w·h pixels | – |
 | 0x05 | TOUCH | – | pressed (1), a (2), b (2): raw values 0–4095 |
 | 0x06 | RAW | panel command (1), data bytes | – |
 | 0x07 | BEEP | duration ms (2), frequency Hz (2) | – |
@@ -108,6 +108,9 @@ reference decoder.
 
 * Coordinates: 480 × 320 landscape, (0,0) top left. Rectangles that cross
   the edge are rejected with status 3.
+* A picture with too few pixels, too many, or an incomplete one at the end
+  gets status 3; what does not fit into the rectangle is not drawn. Firmware
+  up to 0.4.0 says status 0 to a BLIT_RLE with a wrong number of pixels.
 * A frame carries at most 65,535 payload bytes, so one BLIT carries at most
   32,763 pixels. `mel007_host.py` splits larger images by rows.
 * TOUCH: a is the position on layer PA0/PA2, b on layer PA1/PA3. The host

@@ -123,14 +123,13 @@ class Mel007Sim:
             runs = np.frombuffer(data[:len(data) // 3 * 3],
                                  np.dtype([("n", "u1"), ("c", "<u2")]))
             px = np.repeat(runs["c"], runs["n"].astype(np.int64) + 1)
+            whole = len(data) % 3 == 0
             if len(px) != w * h:
                 self.rle_pixel_errors += 1
         n = min(len(px), w * h)
         win = self.fb[y:y + h, x:x + w].reshape(-1).copy()
         win[:n] = px[:n]
         self.fb[y:y + h, x:x + w] = win.reshape(h, w)
-        if cmd == mh.CMD_BLIT_RLE:
-            return ST_OK
         return ST_OK if whole and len(px) == w * h else ST_ARGS
 
     @staticmethod
