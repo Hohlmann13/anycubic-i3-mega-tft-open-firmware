@@ -5,6 +5,7 @@
 #
 #   python -m unittest tests.test_install -v
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -83,6 +84,8 @@ def slashes(path):
 
 @unittest.skipUnless(BASH, "no bash")
 class ScriptTest(unittest.TestCase):
+    pi = PI
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -114,7 +117,7 @@ class ScriptTest(unittest.TestCase):
                  MEL007_TEST_ETC=slashes(self.etc), FAILS="", AS="")
         e.update(env)
         r = subprocess.run([BASH, "-c", RUN, slashes(self.stand_ins),
-                            slashes(os.path.join(PI, name))] + list(args),
+                            slashes(os.path.join(self.pi, name))] + list(args),
                            env=e, capture_output=True, encoding="utf-8", timeout=60)
         with open(self.calls_file, encoding="utf-8") as f:
             self.calls = f.read().splitlines()
@@ -198,9 +201,9 @@ class InstallTest(ScriptTest):
             self.assertIn("\nUser=pi\n", files[name])
             # in the wrong section systemd would only warn and ignore it
             self.assertIn("\nStartLimitIntervalSec=0\n", files[name].split("[Service]")[0])
-        self.assertRegex(files[SCREEN], r'python3 -u /.*/pi/mel007_screen\.py run ')
-        self.assertRegex(files[DROPIN], r'\nExecStart=\nExecStart=/.*/home/\.KlipperScreen-env/'
-                                        r'bin/python /.*/home/KlipperScreen/screen\.py\n')
+        self.assertRegex(files[SCREEN], r'python3 -u "/.*/pi/mel007_screen\.py" run ')
+        self.assertRegex(files[DROPIN], r'\nExecStart=\nExecStart="/.*/home/\.KlipperScreen-env/'
+                                        r'bin/python" "/.*/home/KlipperScreen/screen\.py"\n')
         with open(os.path.join(PI, "99-mel007.rules"), encoding="utf-8", newline="") as f:
             self.assertEqual(files[RULE], f.read())
         self.assertEqual(self.settings(), {"MEL007_PORT": "/dev/mel007", "MEL007_ROTATE": "0",
@@ -234,6 +237,8 @@ class InstallTest(ScriptTest):
         self.assertIn("Port: /dev/b, rotation: 0", self.install())
         self.assertEqual(self.settings(), {"MEL007_PORT": "/dev/b", "MEL007_ARGS": "",
                                            "MEL007_ROTATE": "0", "MEL007_SIZE": "480x320"})
+        self.install("/dev/x|y&z")
+        self.assertEqual(self.settings()["MEL007_PORT"], "/dev/x|y&z")
 
     def test_blanks_in_the_settings(self):
         text = (" MEL007_PORT = /dev/ttyUSB0 \n\tMEL007_ROTATE=90\t\nMEL007_SIZE =320x480\n"
@@ -270,6 +275,40 @@ class InstallTest(ScriptTest):
         self.assertIn("--uninstall", err)
         self.assertNotIn(DROPIN, self.files())      # so KlipperScreen is as it was
         self.assertFalse([c for c in self.calls if "systemctl restart" in c])
+
+    def test_unusual_paths(self):
+        odd, env = "a b & 100% $x $$ ${x} 'y' \u00fc", "c d & 100% \u00fc"
+        if os.name != "nt":
+            odd += " \\ \" |"
+            env += " |"
+        self.make_klipperscreen(odd + "/ks", env + "/env")
+        shutil.copytree(PI, os.path.join(self.tmp, odd, "pi"))
+        self.pi = os.path.join(self.tmp, odd, "pi")
+        out = self.install(KLIPPERSCREEN_DIR=slashes(os.path.join(self.tmp, odd, "ks")),
+                           KLIPPERSCREEN_VENV=slashes(os.path.join(self.tmp, env, "env")))
+        # as in systemd.syntax ("Quoting"), systemd.unit ("Specifiers") and
+        # systemd.service ("Command lines")
+        quoted = odd.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+        quoted = quoted.replace("$", "$$")
+        self.assertIn('/%s/pi/mel007_screen.py" run ' % quoted, self.read(SCREEN))
+        self.assertIn('/%s/env/bin/python" "' % env.replace("%", "%%"), self.read(DROPIN))
+        self.assertIn('/%s/ks/screen.py"\n' % quoted, self.read(DROPIN))
+        # the commands it prints, as a shell reads them
+        commands = re.findall(r"(?:python3|Firmware:) +(.*/mel007_\w+\.(?:py|sh)) ", out)
+        self.assertEqual(len(commands), 3)
+        for command in commands:
+            word = subprocess.run([BASH, "-c", "printf %s " + command], capture_output=True,
+                                  encoding="utf-8").stdout
+            self.assertRegex(word, "^/.*/%s/pi/mel007_[a-z]+[.](py|sh)$" % re.escape(odd))
+
+    def test_paths_that_systemd_refuses(self):
+        for name in ("it's", "a$b") + (() if os.name == "nt" else ('a"b', "a\\b")):
+            with self.subTest(name):
+                self.make_klipperscreen("ks", name + "/env")
+                err = self.refuse(KLIPPERSCREEN_DIR=slashes(os.path.join(self.tmp, "ks")),
+                                  KLIPPERSCREEN_VENV=slashes(os.path.join(self.tmp, name, "env")))
+                self.assertIn("systemd cannot start", err)
+                self.assertIn("/%s/env" % name, err)
 
 
 class UninstallTest(ScriptTest):

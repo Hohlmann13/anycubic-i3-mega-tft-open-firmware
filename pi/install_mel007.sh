@@ -128,6 +128,15 @@ case "$(systemctl show -p LoadState --value KlipperScreen.service)" in
             "Install KlipperScreen as a service, then run this again."
         ;;
 esac
+# systemd wants absolute paths
+KS_DIR="$(cd "$KS_DIR" && pwd)"
+KS_ENV="$(cd "$KS_ENV" && pwd)"
+case "$KS_ENV" in
+    *[\"\'\\\$]*)
+        fail "systemd cannot start KlipperScreen's Python from a path with quotes," \
+            "backslashes or dollar signs: $KS_ENV"
+        ;;
+esac
 
 sudo true
 LEFT="At most packages were installed, KlipperScreen runs as before. Run this again."
@@ -145,9 +154,15 @@ fi
 
 LEFT="Run this again when the cause is fixed, or undo everything with --uninstall."
 echo "== systemd units"
+# The paths are in double quotes in the units: systemd undoes \\ and \" in
+# there, takes a single % for a specifier and ${...} for a variable.
+# \ & | are special to sed.
+quote() {
+    printf '%s' "$1" | sed -e 's/[\\"]/\\&/g' -e 's/%/%%/g' -e 's/\$/$$/g' -e 's/[\\&|]/\\&/g'
+}
 fill() {    # TEMPLATE TARGET
-    sed -e "s|@USER@|$ME|g" -e "s|@SRC@|$SRC|g" \
-        -e "s|@KS_DIR@|$KS_DIR|g" -e "s|@KS_ENV@|$KS_ENV|g" \
+    sed -e "s|@USER@|$ME|g" -e "s|@SRC@|$(quote "$SRC")|g" \
+        -e "s|@KS_DIR@|$(quote "$KS_DIR")|g" -e "s|@KS_ENV@|$(quote "$KS_ENV")|g" \
         "$SRC/systemd/$1" | sudo tee "$2" >/dev/null
     sudo chmod 644 "$2"     # for everybody to read, whatever the umask is
 }
@@ -168,7 +183,7 @@ key() {     # KEY: pattern for its lines; systemd ignores blanks around it
 }
 set_default() {     # KEY VALUE: replace or append a line
     if grep -q "$(key "$1")" "$DEFAULTS"; then
-        sudo sed -i "s|$(key "$1").*|$1=$2|" "$DEFAULTS"
+        sudo sed -i "s|$(key "$1").*|$1=$(printf '%s' "$2" | sed 's/[&|]/\\&/g')|" "$DEFAULTS"
     else
         # the empty line: the last one may lack its line end
         printf '\n%s\n' "$1=$2" | sudo tee -a "$DEFAULTS" >/dev/null
@@ -204,13 +219,14 @@ sudo systemctl enable mel007-xvfb.service mel007-screen.service
 sudo systemctl restart mel007-xvfb.service KlipperScreen.service mel007-screen.service
 
 PORT="$(get_default MEL007_PORT)"
+HERE="$(printf '%q' "$SRC")"
 cat <<EOF
 
 Done. Port: $PORT, rotation: $(get_default MEL007_ROTATE) (see /etc/default/mel007).
   Logs:         journalctl -u mel007-screen -f
   Calibrate:    sudo systemctl stop mel007-screen
-                python3 $SRC/mel007_screen.py calibrate --port $PORT
+                python3 $HERE/mel007_screen.py calibrate --port $PORT
                 sudo systemctl start mel007-screen
-  Test picture: python3 $SRC/mel007_screen.py pattern --port $PORT
-  Firmware:     $SRC/mel007_flash.sh <firmware.bin>
+  Test picture: python3 $HERE/mel007_screen.py pattern --port $PORT
+  Firmware:     $HERE/mel007_flash.sh <firmware.bin>
 EOF
