@@ -58,7 +58,10 @@ READ_CHUNK = 128
 VECTORS = 8
 FLAG_XTAL, FLAG_OVERFLOW, FLAG_BOOTLOADER, FLAG_USB = 1, 2, 4, 8
 FLAG_RESCUE = 0x10      # bootloader held by a finger on the screen at power-on
-FLAG_PAL = 0x20         # firmware knows BLIT_PAL (0.3.3 and later)
+# Flags of the firmware; from the bootloader (FLAG_BOOTLOADER) they mean nothing.
+FLAG_PAL = 0x20         # knows BLIT_PAL (0.3.3 and later)
+FLAG_TONE = 0x40        # BEEP plays in the background and answers at once
+FLAG_HANG = 0x80        # restarted by the watchdog; this PING clears it
 
 
 def _crc_table():
@@ -90,7 +93,8 @@ class Mel007Error(Exception):
 
 class Mel007:
     def __init__(self, port, baud=1000000, timeout=3.0, ser=None):
-        self.pal = False                # BLIT_PAL usable; set by ping_raw()
+        self.flags = 0                  # of the last PING
+        self.pal = self.tone = self.hang = False    # FLAG_PAL, FLAG_TONE, FLAG_HANG
         if ser is not None:             # an open port or a simulator
             self.ser = ser
             return
@@ -166,8 +170,11 @@ class Mel007:
         name, _, rest = data.partition(b"\0")
         if not rest:
             raise Mel007Error("bad answer to PING")
-        flags = data[-1]
-        self.pal = bool(flags & FLAG_PAL) and not flags & FLAG_BOOTLOADER
+        self.flags = flags = data[-1]
+        known = 0 if flags & FLAG_BOOTLOADER else flags
+        self.pal = bool(known & FLAG_PAL)
+        self.tone = bool(known & FLAG_TONE)
+        self.hang = bool(known & FLAG_HANG)
         return name.decode("ascii", "replace"), flags
 
     def ping(self):
@@ -324,7 +331,15 @@ class Mel007:
         self.request(CMD_RAW, bytes([cmd]) + bytes(data))
 
     def beep(self, ms=100, freq=2700):
-        self.request(CMD_BEEP, struct.pack("<2H", ms, freq))
+        """Without FLAG_TONE the answer comes when the tone is over, and
+        tones of that firmware last up to 3.5 times longer than asked."""
+        saved = self.ser.timeout
+        if not self.tone:
+            self._set_timeout((saved or 3.0) + 4 * ms / 1000)
+        try:
+            self.request(CMD_BEEP, struct.pack("<2H", ms, freq))
+        finally:
+            self._set_timeout(saved)
 
     def text(self, x, y, s, scale=2, fg=0xFFFF, bg=0x0000):
         data = self.request(CMD_TEXT, struct.pack("<HHBHH", x, y, scale, fg, bg)
@@ -378,11 +393,14 @@ def main():
         cmd = sys.argv[2]
         if cmd == "ping":
             name, flags = d.ping_raw()
-            print("%s, crystal %s, rx overflow %s, usb host %s%s"
+            print("%s, crystal %s, rx overflow %s, usb host %s%s%s%s"
                   % (name, "ok" if flags & FLAG_XTAL else "MISSING",
                      bool(flags & FLAG_OVERFLOW), bool(flags & FLAG_USB),
                      ", RESCUE MODE (finger at power-on)"
-                     if flags & FLAG_RESCUE else ""))
+                     if flags & FLAG_RESCUE else "",
+                     ", tones in the background" if d.tone else "",
+                     ", RESTARTED BY ITSELF AFTER A HANG (watchdog)"
+                     if d.hang else ""))
         elif cmd == "demo":
             demo(d)
         elif cmd == "touch":

@@ -613,6 +613,8 @@ def open_display(port):
                 raise mh.Mel007Error("%s: no valid firmware (%s), flash one with "
                                      "pi/mel007_flash.sh" % (name, e)) from e
             log("display was waiting in the bootloader, started %s" % name)
+        if dev.hang:                    # only the first PING says so
+            log("the display restarted by itself after a hang (watchdog)")
     except BaseException:
         dev.close()
         raise

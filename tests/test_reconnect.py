@@ -3,7 +3,9 @@
 # waits for real. No hardware, no X server.
 #
 #   python -m unittest discover -s tests -v
+import contextlib
 import importlib.util
+import io
 import itertools
 import os
 import random
@@ -67,11 +69,25 @@ class UsbDisplay(Mel007Sim):
 
     line = None
     restart_delay, restart_time = 0.01, 0.5
+    more_flags = 0                      # for PING
 
     def _firmware(self, cmd, p):
         super()._firmware(cmd, p)
         if self.bootloader:             # command BOOTLOADER
             self._restart()
+        if cmd == mh.CMD_BEEP and not self.more_flags & mh.FLAG_TONE:
+            # does nothing else until the tone is over: 1000 ms last 3.35 s
+            self.line.hang = True
+            self.line.clock.after(self.beeps[-1][0] * 0.00335, self._tone_over)
+
+    def _tone_over(self):
+        self.line.hang = False
+
+    def _reply(self, cmd, status, payload=b""):
+        if cmd == mh.CMD_PING and self.more_flags:
+            payload = payload[:-1] + bytes([payload[-1] | self.more_flags])
+            self.more_flags &= ~mh.FLAG_HANG
+        super()._reply(cmd, status, payload)
 
     def _boot(self, cmd, p):
         super()._boot(cmd, p)
@@ -524,6 +540,54 @@ class PortTest(LineTest):
                         self.sim._reply(c, 0, answer)
                     self.assertIn("bad answer", self.timed(call)[0])
 
+    def test_flags(self):
+        dev = mh.Mel007("/dev/mel007")
+        self.assertEqual((dev.flags, dev.pal, dev.tone, dev.hang), (0, False, False, False))
+        for pal in (False, True):
+            for flags in (0, mh.FLAG_TONE, mh.FLAG_HANG, mh.FLAG_TONE | mh.FLAG_HANG):
+                self.sim.pal, self.sim.more_flags = pal, flags
+                self.assertEqual(dev.ping_raw()[1], dev.flags)
+                self.assertEqual(dev.flags & 0xE0, flags | (mh.FLAG_PAL if pal else 0))
+                self.assertEqual((dev.pal, dev.tone, dev.hang),
+                                 (pal, bool(flags & mh.FLAG_TONE), bool(flags & mh.FLAG_HANG)))
+        self.sim.bootloader = True      # there these bits say nothing
+        self.sim.more_flags = 0xE0
+        dev.ping_raw()
+        self.assertEqual((dev.flags & 0xE0, dev.pal, dev.tone, dev.hang),
+                         (0xE0, False, False, False))
+
+    def test_ping_command(self):
+        def ping():
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", ["mel007_host.py", "/dev/mel007", "ping"]):
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(mh.main(), 0)
+            return out.getvalue()
+
+        plain = "MEL007-FW 0.3, crystal ok, rx overflow False, usb host True"
+        self.assertEqual(ping(), plain + "\n")
+        self.sim.more_flags = mh.FLAG_TONE | mh.FLAG_HANG
+        self.assertEqual(ping(), plain + ", tones in the background, "
+                         "RESTARTED BY ITSELF AFTER A HANG (watchdog)\n")
+        self.assertEqual(ping(), plain + ", tones in the background\n")
+
+    def test_beep(self):
+        """Up to firmware 0.4.0 the answer comes when the tone is over."""
+        dev = mh.Mel007("/dev/mel007")
+        for ms_, tone, seconds in ((60, False, 0.2), (3000, False, 10.05),
+                                   (65535, False, 219.5), (3000, True, 0)):
+            with self.subTest(ms=ms_, tone=tone):
+                self.sim.more_flags = mh.FLAG_TONE if tone else 0
+                dev.ping_raw()
+                start = self.clock.now
+                dev.beep(ms_, 440)
+                self.assertEqual(self.sim.beeps[-1], (ms_, 440))
+                self.assertAlmostEqual(self.clock.now - start, seconds, delta=0.1)
+                self.assertEqual(dev.ser.timeout, 3.0)
+        self.line.mute = True           # and a missing answer is still noticed
+        self.assertAlmostEqual(self.timed(dev.beep)[1], 3, places=1)
+        self.assertEqual(dev.ser.timeout, 3.0)
+
     def test_update_whenever_the_port_vanishes(self):
         """The display restarts a moment after it answered: the port can go
         away at any point of the next PING (0.43 ms), also just before the
@@ -572,6 +636,7 @@ class ReconnectTest(LineTest):
     tests something breaks after 3 s and works again after 18 s."""
 
     BREAK, REPAIR = 3, 18
+    HANG = "the display restarted by itself after a hang (watchdog)"
 
     def setUp(self):
         super().setUp()
@@ -731,7 +796,20 @@ class ReconnectTest(LineTest):
         self.clock.after(self.BREAK + 5, lambda: self.draw(self.page(2)))
         self.clock.after(self.REPAIR, self.unplug)
         self.clock.after(self.REPAIR + 0.5, self.plug)
+        self.clock.after(self.REPAIR + 0.5, lambda: setattr(
+            self.sim, "more_flags", mh.FLAG_HANG))
         self.assert_recovers("Write timeout", "write failed")
+        self.assertEqual(self.logs.count(self.HANG), 1)
+
+    def test_hang_is_logged_once(self):
+        """Also if the first attempts after it end with other errors."""
+        self.stop_x()
+        self.sim.more_flags = mh.FLAG_HANG
+        self.clock.after(9, lambda: self.start_x(self.page(2)))
+        self.clock.after(15, lambda: self.start_x(self.page(3)))
+        self.run_bridge(20)
+        self.assert_shown()
+        self.assertEqual(self.logs.count(self.HANG), 1)
 
     def test_answers_stop(self):
         self.clock.after(self.BREAK, lambda: setattr(self.line, "mute", True))
