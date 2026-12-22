@@ -28,9 +28,9 @@ enum {
     CMD_TOUCH = 0x05, CMD_RAW = 0x06, CMD_BEEP = 0x07, CMD_TEXT = 0x08,
     CMD_BOOTLOADER = 0x09, CMD_BLIT_PAL = 0x0A,
 };
-enum {
-    ST_OK = 0, ST_CRC = 1, ST_UNKNOWN = 2, ST_ARGS = 3, ST_OVERFLOW = 4,
-    ST_TIMEOUT = 5,
+enum {                                  /* 4 and 5 are reserved, never sent */
+    ST_OK = 0, ST_CRC = 1, ST_UNKNOWN = 2, ST_ARGS = 3,
+    ST_TIMEOUT = -1,            /* the rest of a frame is missing: no answer */
 };
 
 static volatile uint32_t ms_ticks;
@@ -409,19 +409,64 @@ static int rect_ok(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
            && x + w <= PANEL_W && y + h <= PANEL_H;
 }
 
-/* Reads the rest of a frame and the CRC; returns the status. */
-static int finish(uint16_t left, uint8_t *crc)
+/* Reads n bytes of the payload; returns 0 if they do not come. */
+static int get_payload(uint8_t *p, unsigned n, uint8_t *crc)
 {
+    int b;
+
+    while (n--) {
+        if ((b = rx_get()) < 0)
+            return 0;
+        *p++ = b;
+        *crc = crc8(*crc, b);
+    }
+    return 1;
+}
+
+/* Reads the rest of a frame and the CRC. st is what the payload deserves so
+ * far. All commands end their frame here, so that errors always count in the
+ * same order: no answer to half a frame, then a wrong CRC, then st. */
+static int finish(uint16_t left, uint8_t *crc, int st)
+{
+    int b;
+
     while (left--) {
-        int b = rx_get();
-        if (b < 0)
+        if ((b = rx_get()) < 0)
             return ST_TIMEOUT;
         *crc = crc8(*crc, b);
     }
-    int c = rx_get();
-    if (c < 0)
+    if ((b = rx_get()) < 0)
         return ST_TIMEOUT;
-    return c == *crc ? ST_OK : ST_CRC;
+    return b == *crc ? st : ST_CRC;
+}
+
+/* The next three read the payload after the rectangle and the CRC, and
+ * stream the pixels straight into the window on the panel. */
+
+static int blit_raw(uint16_t len, uint32_t pixels, uint8_t *crc)
+{
+    int st = len == pixels * 2 ? ST_OK : ST_ARGS, lo, hi;
+
+    for (; len >= 2; len -= 2) {
+        if ((lo = rx_get()) < 0 || (hi = rx_get()) < 0)
+            return ST_TIMEOUT;
+        *crc = crc8(crc8(*crc, lo), hi);
+        panel_pixel(lo | (hi << 8));
+    }
+    return finish(len, crc, st);
+}
+
+static int blit_rle(uint16_t len, uint8_t *crc)
+{
+    int n, lo, hi;
+
+    for (; len >= 3; len -= 3) {
+        if ((n = rx_get()) < 0 || (lo = rx_get()) < 0 || (hi = rx_get()) < 0)
+            return ST_TIMEOUT;
+        *crc = crc8(crc8(crc8(*crc, n), lo), hi);
+        panel_repeat(lo | (hi << 8), (uint32_t)n + 1);
+    }
+    return finish(len, crc, ST_OK);
 }
 
 /* BLIT_PAL: palette size (1, at most 128), palette (2 bytes per colour),
@@ -432,12 +477,11 @@ static int finish(uint16_t left, uint8_t *crc)
  *                   | b) + 1)
  *   0xFF, lo, hi    one pixel of this colour
  * Anti-aliased text makes single pixels of a few colours, which cost one
- * byte here instead of three with BLIT_RLE. Reads the payload after the
- * rectangle up to, not including, the CRC. */
+ * byte here instead of three with BLIT_RLE. */
 static int blit_pal(uint16_t len, uint32_t pixels, uint8_t *crc)
 {
     static uint16_t pal[128];
-    int st = ST_OK, b, n_pal;
+    int st = ST_OK, b, lo, hi, n_pal;
     uint16_t last = 0;
 
     if (len < 1 || (n_pal = rx_get()) < 0)
@@ -448,14 +492,9 @@ static int blit_pal(uint16_t len, uint32_t pixels, uint8_t *crc)
         n_pal = 0;
         st = ST_ARGS;
     }
-    for (int i = 0; i < n_pal; i++) {
-        int lo = rx_get(), hi = rx_get();
-        if (lo < 0 || hi < 0)
-            return ST_TIMEOUT;
-        *crc = crc8(crc8(*crc, lo), hi);
-        pal[i] = lo | (hi << 8);
-        len -= 2;
-    }
+    if (!get_payload((uint8_t *)pal, 2 * n_pal, crc))
+        return ST_TIMEOUT;
+    len -= 2 * n_pal;
     while (len && st == ST_OK) {
         if ((b = rx_get()) < 0)
             return ST_TIMEOUT;
@@ -469,15 +508,13 @@ static int blit_pal(uint16_t len, uint32_t pixels, uint8_t *crc)
         } else if (b < 0xC0) {
             n = (b & 0x3F) + 1;
         } else if (b < 0xE0 && len >= 1) {
-            int b2 = rx_get();
-            if (b2 < 0)
+            if ((lo = rx_get()) < 0)
                 return ST_TIMEOUT;
-            *crc = crc8(*crc, b2);
+            *crc = crc8(*crc, lo);
             len--;
-            n = (((uint32_t)b & 0x1F) << 8 | b2) + 1;
+            n = (((uint32_t)b & 0x1F) << 8 | lo) + 1;
         } else if (b == 0xFF && len >= 2) {
-            int lo = rx_get(), hi = rx_get();
-            if (lo < 0 || hi < 0)
+            if ((lo = rx_get()) < 0 || (hi = rx_get()) < 0)
                 return ST_TIMEOUT;
             *crc = crc8(crc8(*crc, lo), hi);
             len -= 2;
@@ -495,62 +532,32 @@ static int blit_pal(uint16_t len, uint32_t pixels, uint8_t *crc)
     }
     if (st == ST_OK && pixels)
         st = ST_ARGS;
-    int f = finish(len, crc);
-    return f != ST_OK ? f : st;
+    return finish(len, crc, st);
 }
 
-/* BLIT and BLIT_RLE stream their pixels straight into the panel. */
 static int do_blit(uint8_t cmd, uint16_t len, uint8_t *crc)
 {
-    uint8_t h[8];
-    int b, st = ST_OK;
+    uint8_t p[8];
+    int st;
 
-    if (len < 8)
-        return finish(len, crc) == ST_OK ? ST_ARGS : ST_CRC;
-    for (int i = 0; i < 8; i++) {
-        if ((b = rx_get()) < 0)
-            return ST_TIMEOUT;
-        h[i] = b;
-        *crc = crc8(*crc, b);
-    }
-    len -= 8;
-    uint16_t x = get16(h), y = get16(h + 2), w = get16(h + 4), hh = get16(h + 6);
-    uint32_t pixels = (uint32_t)w * hh;
-    if (!rect_ok(x, y, w, hh))
-        return finish(len, crc) == ST_OK ? ST_ARGS : ST_CRC;
-    panel_window(x, y, w, hh);
-    if (cmd == CMD_BLIT) {
-        if (len != pixels * 2)
-            st = ST_ARGS;
-        while (len >= 2) {
-            int lo = rx_get(), hi = rx_get();
-            if (lo < 0 || hi < 0) {
-                panel_end();
-                return ST_TIMEOUT;
-            }
-            *crc = crc8(crc8(*crc, lo), hi);
-            panel_pixel(lo | (hi << 8));
-            len -= 2;
-        }
-    } else if (cmd == CMD_BLIT_PAL) {
+    if (len < sizeof(p))
+        return finish(len, crc, ST_ARGS);
+    if (!get_payload(p, sizeof(p), crc))
+        return ST_TIMEOUT;
+    len -= sizeof(p);
+    uint16_t x = get16(p), y = get16(p + 2), w = get16(p + 4), h = get16(p + 6);
+    uint32_t pixels = (uint32_t)w * h;
+    if (!rect_ok(x, y, w, h))
+        return finish(len, crc, ST_ARGS);
+    panel_window(x, y, w, h);
+    if (cmd == CMD_BLIT)
+        st = blit_raw(len, pixels, crc);
+    else if (cmd == CMD_BLIT_RLE)
+        st = blit_rle(len, crc);
+    else
         st = blit_pal(len, pixels, crc);
-        panel_end();
-        return st;
-    } else {
-        while (len >= 3) {
-            int n = rx_get(), lo = rx_get(), hi = rx_get();
-            if (n < 0 || lo < 0 || hi < 0) {
-                panel_end();
-                return ST_TIMEOUT;
-            }
-            *crc = crc8(crc8(crc8(*crc, n), lo), hi);
-            panel_repeat(lo | (hi << 8), (uint32_t)n + 1);
-            len -= 3;
-        }
-    }
     panel_end();
-    int f = finish(len, crc);
-    return f != ST_OK ? f : st;
+    return st;
 }
 
 static void handle_frame(void)
@@ -571,20 +578,11 @@ static void handle_frame(void)
             reply(cmd, st, 0, 0);
         return;
     }
-    if (len > sizeof(p)) {
-        st = finish(len, &crc);
-        if (st != ST_TIMEOUT)
-            reply(cmd, ST_ARGS, 0, 0);
+    /* of a longer payload p holds the start; the commands check len */
+    uint16_t kept = len < sizeof(p) ? len : sizeof(p);
+    if (!get_payload(p, kept, &crc))
         return;
-    }
-    for (uint16_t i = 0; i < len; i++) {
-        int b = rx_get();
-        if (b < 0)
-            return;
-        p[i] = b;
-        crc = crc8(crc, b);
-    }
-    st = finish(0, &crc);
+    st = finish(len - kept, &crc, ST_OK);
     if (st == ST_TIMEOUT)
         return;
     if (st != ST_OK) {
@@ -626,7 +624,7 @@ static void handle_frame(void)
         break;
     }
     case CMD_RAW:
-        if (len < 1) {
+        if (len < 1 || len > sizeof(p)) {
             reply(cmd, ST_ARGS, 0, 0);
             break;
         }
@@ -664,6 +662,10 @@ static void handle_frame(void)
         }
         break;
     case CMD_BOOTLOADER:
+        if (len > sizeof(p)) {  /* must be a mistake: do not restart for it */
+            reply(cmd, ST_ARGS, 0, 0);
+            break;
+        }
         /* Answer first (reply() waits for USB), then restart into the
          * bootloader in the LDROM; the reset also drops the USB link. */
         reply(cmd, ST_OK, 0, 0);

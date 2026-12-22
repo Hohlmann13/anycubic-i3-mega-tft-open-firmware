@@ -36,13 +36,38 @@ All numbers are little endian.
 | display → host | `5A` · command (1) · status (1) · length (2) · payload · CRC (1) |
 
 CRC-8, polynomial 0x07, initial value 0, over everything after the sync
-byte. Every command gets exactly one answer, sent after it has been
-executed. The host waits for the answer before sending the next command;
-that is the flow control. If no byte arrives for 100 ms inside a frame,
-the firmware drops the frame without an answer.
+byte. Every frame that arrives completely gets exactly one answer, sent
+after the command has been executed. The host waits for the answer before it
+sends the next frame; that is the flow control. Between two frames the
+display skips everything that is not `A5`.
 
-Status: 0 = ok, 1 = bad CRC, 2 = unknown command, 3 = bad arguments,
-4 = overflow, 5 = timeout, 6 = flash error (bootloader only).
+| Status | Meaning |
+|---|---|
+| 0 | ok |
+| 1 | wrong CRC |
+| 2 | unknown command |
+| 3 | bad arguments: wrong length, outside the screen, and so on |
+| 4, 5 | reserved, never sent |
+| 6 | flash error (bootloader only) |
+
+What goes wrong is reported in this order:
+
+1. **Timeout.** If the next byte of a frame does not come within 100 ms, the
+   display drops the frame without an answer and waits for the next `A5`.
+   The 100 ms start when it has worked off what it received before: drawing
+   that can take another 60 ms (simulated), and the bootloader may wait for
+   100 ms up to three times. So a host that has to give up in the middle of
+   a frame, or gets no answer, sends nothing for at least 0.5 s; otherwise
+   the display may take the next frame for the rest of the old one.
+2. **Wrong CRC:** status 1, whatever else is wrong with the frame. The
+   command is not executed, except for the pictures, see below.
+3. **Unknown command or bad arguments:** status 2 or 3.
+
+**Pictures** (BLIT, BLIT_RLE, BLIT_PAL) are drawn while they arrive, the
+display has no memory for them. So when one is dropped, or gets another
+status than 0, a part of its pixels may be on the panel already. If the wrong
+bit was in the rectangle, they are even in another place: after a
+wrong CRC or a missing answer the host has to draw the whole screen again.
 
 ## Firmware commands
 
@@ -89,6 +114,8 @@ reference decoder.
   does the calibration (see [hardware.md](hardware.md#touch)).
 * RAW passes commands to the panel unchanged, for example `0x36` (MADCTL)
   for another orientation or `0x21`/`0x20` to invert the colours.
+* PING and TOUCH ignore a payload. BOOTLOADER does too, but refuses one of
+  more than 64 bytes with status 3.
 * BEEP plays the tone and answers when it is over. It plays whole periods,
   at least one, so a tone can be up to half a period shorter or longer, and a
   very short one lasts one period. Firmware up to 0.4.0 plays every tone

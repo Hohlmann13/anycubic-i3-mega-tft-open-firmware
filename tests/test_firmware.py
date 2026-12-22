@@ -382,8 +382,9 @@ class CommandTest(FirmwareTest):
         np.testing.assert_array_equal(result.picture, 0x1234)
 
     def test_bootloader_command(self):
-        for model in "pc", "uart":
-            result = self.simulate([frame(mh.CMD_BOOTLOADER), chipsim.Request(timeout_ms=5)], model)
+        for model, payload in ("pc", b""), ("uart", b""), ("pc", bytes(64)):
+            result = self.simulate([frame(mh.CMD_BOOTLOADER, payload),
+                                    chipsim.Request(timeout_ms=5)], model)
             self.assertEqual(result.answers[0].raw, answer(mh.CMD_BOOTLOADER))
             self.assertEqual(result.reset_to, "LDROM")
             # tells the bootloader to stay (BOOT_MAGIC_STAY in nuc120.h)
@@ -521,9 +522,8 @@ class BadFrameTest(FirmwareTest):
         jobs = {}
         for seed, model in enumerate(("pc", "uart", "pi", "pc", "uart", "pc")):
             random = np.random.RandomState(seed)
-            # When the rest of a frame is missing, the firmware drops it after
-            # 100 to 300 ms, see KNOWN_DIFFERENCES.
-            requests = [chipsim.Request(data, timeout_ms=350) for _ in range(60)
+            # when the rest of a frame is missing, the firmware drops it after 100 ms
+            requests = [chipsim.Request(data, timeout_ms=110) for _ in range(60)
                         for data in (bad_frame(random), PING)]
             jobs[seed, model] = ((IMAGE, requests + good, model), {})
         for name, result in chipsim.run_all(jobs).items():
@@ -534,6 +534,31 @@ class BadFrameTest(FirmwareTest):
                     self.check_answer(requests[n].data, result.answers[n])
                     self.assertPing(result.answers[n + 1].raw, 0x21 if name[1] == "uart" else 0x29)
                 np.testing.assert_array_equal(result.picture, pattern)
+
+    def test_pauses_inside_a_frame(self):
+        """Up to 100 ms may pass between two bytes of a frame."""
+        box = fill(1, 1, 5, 5, WHITE)
+        pixel = frame(mh.CMD_BLIT, rect(1, 1, 1, 1) + b"12")
+        cuts = [(box, 1), (box, 3), (box, 6), (box, 14), (pixel, 12), (pixel, 13), (pixel, 14)]
+        requests = [part for request, at in cuts
+                    for part in (chipsim.Request(request[:at], timeout_ms=95), request[at:])]
+        for model in "pc", "uart":
+            with self.subTest(model):
+                answers = self.simulate(requests, model).answers
+                self.assertEqual([got.raw for got in answers],
+                                 [raw for request, _ in cuts for raw in (b"", answer(request[1]))])
+
+    def test_silence_after_half_a_frame(self):
+        """After 0.5 s without a byte the display takes the next frame for a new
+        one, even if it had to fill the whole screen in the meantime."""
+        screen = one_color(320)
+        requests = [screen, chipsim.Request(screen[:-1], timeout_ms=500), PING]
+        for model, timing, options in (("pc", "calibrated", {}), ("pi", "calibrated", {}),
+                                       ("uart", "pessimistic", {"crystal": 0})):
+            with self.subTest(model=model, timing=timing, **options):
+                whole, half, ping = self.simulate(requests, model, timing, **options).answers
+                self.assertEqual((whole.raw, half.raw), (answer(mh.CMD_BLIT_PAL), b""))
+                self.assertPing(ping.raw, 0x20 if options else 0x29)
 
     def check_answer(self, request, got):
         """Every whole frame gets exactly one answer."""
@@ -553,6 +578,18 @@ def runs(*pairs):
 def codes(colors, *data):
     """Data of BLIT_PAL: a palette and the codes as numbers."""
     return bytes([len(colors)]) + struct.pack("<%dH" % len(colors), *colors) + bytes(data)
+
+
+def one_color(rows, dots=0):
+    """A BLIT_PAL that fills the first rows with one colour. Its last dots (an
+    even number) are single pixels of two colours, which take a byte each."""
+    left, data = mh.WIDTH * rows - 1 - dots, [0]
+    while left:
+        count = min(left, 8192)
+        data += [0xC0 | (count - 1) >> 8, (count - 1) & 0xFF]
+        left -= count
+    return frame(mh.CMD_BLIT_PAL, rect(0, 0, mh.WIDTH, rows)
+                 + codes([0x1234, WHITE], *data, *[1, 0] * (dots // 2)))
 
 
 def conformance_cases():
@@ -627,7 +664,7 @@ def conformance_cases():
     # payload sizes that are wrong, at the size of a USB packet, or too long
     sizes = {mh.CMD_PING: (0, 5, 58, 59, 60, 64, 65), mh.CMD_FILL: (0, 9, 11, 65),
              mh.CMD_TOUCH: (3, 65), mh.CMD_RAW: (0, 64, 65), mh.CMD_BEEP: (0, 3, 5, 65),
-             mh.CMD_TEXT: (0, 8, 65), 0x0B: (64, 65, 1000)}
+             mh.CMD_TEXT: (0, 8, 65), mh.CMD_BOOTLOADER: (65, 1000), 0x0B: (64, 65, 1000)}
     for cmd, lengths in sizes.items():
         for length in lengths:
             cases["%s with %d bytes" % (NAMES.get(cmd, "unknown"), length)] \
@@ -639,14 +676,14 @@ def conformance_cases():
                  "BLIT half a rectangle", "RLE", "RLE too many pixels", "PAL", "PAL 129 colours",
                  "PAL code E0", "PAL no palette size", "PAL too many pixels", "TOUCH", "RAW",
                  "BEEP", "TEXT", "PING with 0 bytes", "FILL with 9 bytes", "FILL with 65 bytes",
-                 "command 0B", "unknown with 65 bytes"):
+                 "command 0B", "unknown with 65 bytes", "unknown with 1000 bytes"):
         request, = cases[name]
         cases["wrong CRC: " + name] = [request[:-1] + bytes([request[-1] ^ 1])]
     cases["wrong CRC: BOOTLOADER"] = [frame(mh.CMD_BOOTLOADER, crc_error=1)]
-    # the host stops in the middle of a frame and starts again 150 ms later
+    # the host stops in the middle of a frame and starts again 110 ms later
     for name, lengths in (("PING with 0 bytes", (1, 2, 4)), ("FILL everything", (3, 9, 14)),
                           ("BLIT", (4, 11, 12, 13, 212)), ("BLIT outside", (12, 18)),
-                          ("BLIT half a rectangle", (8,)), ("RLE", (12, 13, 14, 21)),
+                          ("BLIT half a rectangle", (8, 11)), ("RLE", (12, 13, 14, 21)),
                           ("PAL", (12, 13, 14, 19, 24, 25, 30)), ("unknown with 65 bytes", (40,))):
         for length in lengths:
             cases["%s, only %d bytes" % (name, length)] = [cases[name][0][:length], PING]
@@ -658,32 +695,11 @@ def conformance_cases():
 # the payload of PING) and the CRC of the picture after that. Whoever makes
 # them agree has to remove the entry here.
 _BLACK = chipsim.picture_crc(testpics.solid(0))
-_LONG = "the firmware takes at most 64 bytes with this command and says status 3"
-_SLOW = ("docs/protocol.md: a frame is dropped when no byte comes for 100 ms. The firmware "
-         "waits that long for each byte of a pixel or a run, 200 or 300 ms in all, and "
-         "takes the PING for the missing bytes")
-_CUT = ("docs/protocol.md: no answer to a frame that is dropped. The firmware says "
-        "status 1 if it did not want the pixels anyway")
 _CLIP = ("the firmware leaves out letters that do not fit into the line and says how far it "
          "came, the model counts them all")
 _NO_PALETTE = ("a firmware bug: it says status 3 without reading the CRC. If that is A5, it "
                "takes it for the start of the next frame, and the PING gets lost")
 KNOWN_DIFFERENCES = {
-    "PING with 65 bytes": (_LONG, ["01 03"], _BLACK),
-    "TOUCH with 65 bytes": (_LONG, ["05 03"], _BLACK),
-    "RAW with 65 bytes": (_LONG, ["06 03"], _BLACK),
-    "unknown with 65 bytes": (_LONG, ["0b 03"], _BLACK),
-    "unknown with 1000 bytes": (_LONG, ["0b 03"], _BLACK),
-    "wrong CRC: FILL with 65 bytes": (_LONG + ", even if the CRC is wrong", ["02 03"], _BLACK),
-    "wrong CRC: unknown with 65 bytes": (_LONG + ", even if the CRC is wrong", ["0b 03"], _BLACK),
-    "BLIT, only 12 bytes": (_SLOW, ["", ""], _BLACK),
-    "RLE, only 12 bytes": (_SLOW, ["", ""], _BLACK),
-    "RLE, only 13 bytes": (_SLOW, ["", ""], _BLACK),
-    "PAL, only 13 bytes": (_SLOW, ["", ""], _BLACK),
-    "PAL, only 24 bytes": (_SLOW, ["", ""], 0x2E43D2A2),
-    "BLIT outside, only 12 bytes": (_CUT, ["03 01", "01 00"], _BLACK),
-    "BLIT outside, only 18 bytes": (_CUT, ["03 01", "01 00"], _BLACK),
-    "BLIT half a rectangle, only 8 bytes": (_CUT, ["03 01", "01 00"], _BLACK),
     "PAL no palette size, CRC A5": (_NO_PALETTE, ["0a 03", "a5 01"], _BLACK),
     "wrong CRC: PAL no palette size": (_NO_PALETTE, ["0a 03"], _BLACK),
     "RLE too many pixels": ("both say status 0; on the panel the rest starts again at the top "
@@ -708,7 +724,7 @@ class ConformanceTest(FirmwareTest):
 
     def test_same_answers(self):
         cases = {name: [CLEAR] + frames for name, frames in conformance_cases().items()}
-        requests = [chipsim.Request(request, timeout_ms=150)
+        requests = [chipsim.Request(request, timeout_ms=110)
                     for request in [PING] + sum(cases.values(), [])]
         results = chipsim.run_all({link: ((IMAGE, requests, link), {}) for link in ("pc", "uart")})
         for link, result in results.items():

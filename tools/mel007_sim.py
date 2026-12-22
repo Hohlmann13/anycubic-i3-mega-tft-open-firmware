@@ -197,8 +197,10 @@ class Mel007Sim:
             self.texts.append((x, y, s))
             self._reply(cmd, ST_OK, struct.pack("<H", x + 6 * scale * len(s)))
         elif cmd == mh.CMD_RAW:
-            self._reply(cmd, ST_OK if p else ST_ARGS)
+            self._reply(cmd, ST_OK if 1 <= len(p) <= 64 else ST_ARGS)
         elif cmd == mh.CMD_BOOTLOADER:
+            if len(p) > 64:
+                return self._reply(cmd, ST_ARGS)
             self._reply(cmd, ST_OK)
             self.bootloader = True
         else:
