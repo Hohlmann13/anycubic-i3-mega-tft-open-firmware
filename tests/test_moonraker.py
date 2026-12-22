@@ -1,10 +1,12 @@
-# Offline tests for the sounds: pi/mel007_moonraker.py against a simulated
-# Moonraker and the simulated display. No Klipper needed.
+# Offline tests for the sounds: pi/mel007_moonraker.py and pi/mel007_macros.cfg
+# against a simulated Moonraker and the simulated display. No Klipper needed.
 #
 #   python -m unittest discover -s tests -v
+import configparser
 import json
 import os
 import queue
+import re
 import socket
 import sys
 import tempfile
@@ -12,6 +14,11 @@ import threading
 import types
 import unittest
 from unittest import mock
+
+try:
+    import jinja2
+except ImportError:
+    jinja2 = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -916,6 +923,60 @@ class BridgeTest(ClientCase):
         # (100, 1000) is the last beep of new_events()
         self.assertEqual(display.beeps, [(200, 440), (2000, 5000), *mm.TUNES["complete"],
                                          (100, 1000), mm.CLICK])
+
+
+def klipper_params(line):
+    """The parameters of a G-code line for the macro, split as in gcode.py of
+    Klipper: 1E3 is no number there, but the parameters 1 and E3."""
+    parts = re.split("([A-Z_]+|[A-Z*])", line.partition(";")[0].upper())
+    return {parts[i]: parts[i + 1].strip() for i in range(1, len(parts), 2)}
+
+
+class MacroTest(unittest.TestCase):
+    def setUp(self):
+        with open(os.path.join(ROOT, "pi", "mel007_macros.cfg"), encoding="ascii") as f:
+            lines = f.read().split("\n")
+        # as klippy/configfile.py does it
+        parser = configparser.RawConfigParser(strict=False, inline_comment_prefixes=(";", "#"))
+        parser.read_string("\n".join(line.partition("#")[0] for line in lines))
+        self.assertEqual(parser.sections(), ["gcode_macro M300"])
+        self.macro = parser["gcode_macro M300"]
+
+    def test_calls_the_method_of_the_bridge(self):
+        self.assertEqual(set(self.macro), {"description", "gcode"})
+        gcode = self.macro["gcode"]
+        self.assertIn('action_call_remote_method("%s",' % mm.METHOD, gcode)
+        self.assertIn("frequency=", gcode)
+        self.assertIn("duration=", gcode)
+        self.assertEqual(gcode.count("{"), gcode.count("}"))
+
+    @unittest.skipUnless(jinja2, "needs jinja2")
+    def test_parameters(self):
+        """No parameter may raise an error: that would stop the print."""
+        template = jinja2.Environment("{%", "%}", "{", "}").from_string(self.macro["gcode"])
+        for line, expected in (
+                ("M300 S440 P200", (440, 200)),
+                ("M300", (1000, 100)),
+                ("M300 S440", (440, 100)),
+                ("M300 P200", (1000, 200)),
+                ("M300 S P", (1000, 100)),
+                ("M300 S440.5 P100.7", (440, 100)),
+                ("M300 S0 P500", (0, 500)),
+                ("M300 S-5 P-5", (0, 0)),
+                ("M300 S99999 P99999", (5000, 2000)),
+                ("M300 S=440 P..", (1000, 100)),
+                ("M300 SNAN PINF", (1000, 100)),
+                ("M300 S1E999 P99999", (1, 2000)),
+                ("M300 S%s P%s" % ("9" * 400, "9" * 400), (5000, 2000)),
+                ("M300 S-%s P-%s" % ("9" * 400, "9" * 400), (0, 0)),
+                ("n5 m300s440p200*33 ; P5", (440, 200))):
+            with self.subTest(line=line[:40]):
+                method = mock.Mock(return_value="")
+                text = template.render(params=klipper_params(line),
+                                       action_call_remote_method=method)
+                self.assertEqual(text.strip(), "")
+                method.assert_called_once_with(mm.METHOD, frequency=expected[0],
+                                               duration=expected[1])
 
 
 if __name__ == "__main__":
