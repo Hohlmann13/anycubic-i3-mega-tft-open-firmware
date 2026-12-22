@@ -1,5 +1,9 @@
 # build output (publish images as release assets instead)
 firmware/build/
+# the chip simulator, built by tools/chipsim/chipsim.py
+tools/chipsim/build/
+tools/chipsim/bin/
+tools/chipsim/obj/
 # logs and chip backups written by the tools; backups of stock firmware
 # must never be committed
 logs/*
