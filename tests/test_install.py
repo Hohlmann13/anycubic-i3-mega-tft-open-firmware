@@ -1,7 +1,7 @@
-# Tests for pi/install_mel007.sh. It runs in bash with stand-ins for every
-# command that would change the system (sudo, systemctl, apt-get, ...) and
-# with a temporary folder instead of /etc. Works on Linux and with Git Bash
-# on Windows, skipped without a bash.
+# Tests for pi/install_mel007.sh and pi/mel007_flash.sh. The scripts run in
+# bash with stand-ins for every command that would change the system (sudo,
+# systemctl, apt-get, ...) and with a temporary folder instead of /etc. Works
+# on Linux and with Git Bash on Windows, skipped without a bash.
 #
 #   python -m unittest tests.test_install -v
 import os
@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -40,6 +41,7 @@ systemctl() {
     call systemctl "$@" || return 1
     case "$1" in
         show) echo "${LOAD_STATE-loaded}" ;;
+        is-active) echo "${ACTIVE-inactive}"; [ "$ACTIVE" = active ] ;;
     esac
 }
 apt-get() { call apt-get "$@"; }
@@ -58,6 +60,19 @@ id() {
         -nG) echo "${LOGIN_GROUPS-pi dialout}" ;;       # of this login
         "-nG pi") echo "${USER_GROUPS-pi dialout}" ;;   # in /etc/group
     esac
+}
+flock() { if [ -n "$REAL_FLOCK" ]; then command flock "$@"; else call flock "$@"; fi; }
+systemd-run() {     # --quiet --collect --working-directory=DIR COMMAND...
+    call systemd-run "${@/"$SRC"/SRC}" || return 1
+    # like systemd: on its own, without the open files of the script
+    if [ -n "$REAL_FLOCK" ]; then
+        (cd "${3#*=}" && exec "${@:4}") 9<&- >/dev/null 2>&1 &
+    fi
+}
+sleep() { :; }
+python3() {
+    [ -z "$SIGNAL" ] || kill "-$SIGNAL" $$
+    call python3 "${@:2}"           # without the path of mel007_host.py
 }
 """
 RUN = 'source "$0" || exit 99; script=$1; shift; source "$script" "$@"'
@@ -114,7 +129,7 @@ class ScriptTest(unittest.TestCase):
         self.write("calls", "")
         e = {k: v for k, v in os.environ.items() if not k.startswith(("KLIPPERSCREEN_", "MEL007_"))}
         e.update(HOME=slashes(os.path.join(self.tmp, "home")), CALLS=slashes(self.calls_file),
-                 MEL007_TEST_ETC=slashes(self.etc), FAILS="", AS="")
+                 MEL007_TEST_ETC=slashes(self.etc), FAILS="", SIGNAL="", REAL_FLOCK="", AS="")
         e.update(env)
         r = subprocess.run([BASH, "-c", RUN, slashes(self.stand_ins),
                             slashes(os.path.join(self.pi, name))] + list(args),
@@ -368,6 +383,90 @@ class UninstallTest(ScriptTest):
                                      FAILS="systemctl daemon-reload")
         self.assertEqual((code, out), (1, ""))
         self.assertIn("KlipperScreen may be stopped. Run this again.", err)
+
+
+class FlashTest(ScriptTest):
+    # The script holds a lock on itself. systemd waits for it and then starts
+    # the service: test_real_lock tries that part.
+    ORDER = ("sudo systemd-run --quiet --collect --working-directory=SRC "
+             "flock mel007_flash.sh systemctl start mel007-screen.service")
+    STOP = "sudo systemctl stop mel007-screen.service"
+
+    def setUp(self):
+        super().setUp()
+        self.image = slashes(self.write("mel007.bin", "image"))
+
+    def flash(self, *args, **env):
+        code, _, err = self.script("mel007_flash.sh", *args, **env)
+        return code, err, [c for c in self.calls if not c.startswith(("flock", "systemctl is-"))]
+
+    def test_stops_the_service_and_starts_it_again(self):
+        # systemd takes these settings, a shell would try to run "15"
+        self.write("etc/default/mel007", 'MEL007_ARGS=--fps 15\n MEL007_PORT = "/dev/x" \n')
+        done = ["python3 /dev/x flash " + self.image, "python3 /dev/x ping"]
+        for state in ("active", "activating"):
+            self.assertEqual(self.flash(self.image, ACTIVE=state),
+                             (0, "", [self.ORDER, self.STOP] + done))
+        for state in ("inactive", "failed"):
+            self.assertEqual(self.flash(self.image, ACTIVE=state), (0, "", done))
+
+    def test_port(self):
+        self.assertEqual(self.flash(self.image)[2][0], "python3 /dev/mel007 flash " + self.image)
+        self.assertEqual(self.flash(self.image, "/dev/y")[2][0],
+                         "python3 /dev/y flash " + self.image)
+
+    def test_failed_update(self):
+        code, _, calls = self.flash(self.image, ACTIVE="active", FAILS="python3 *")
+        self.assertEqual((code, calls), (1, [self.ORDER, self.STOP,
+                                             "python3 /dev/mel007 flash " + self.image]))
+
+    def test_interrupted_update(self):
+        for signal in ("INT", "TERM", "HUP", "KILL"):
+            code, _, calls = self.flash(self.image, ACTIVE="active", SIGNAL=signal)
+            self.assertNotEqual(code, 0, signal)
+            self.assertEqual(calls, [self.ORDER, self.STOP], signal)
+
+    def test_service_stays_if_systemd_does_not_take_the_order(self):
+        code, _, calls = self.flash(self.image, ACTIVE="active", FAILS="systemd-run *")
+        self.assertEqual((code, calls), (1, [self.ORDER]))
+
+    def test_checks_come_before_the_service_is_stopped(self):
+        for args, code, message in (([], 2, "usage"), (["--foo"], 2, "usage"), (["-h"], 0, ""),
+                                    ([self.image, "--foo"], 2, "usage"),
+                                    ([self.image, "ttyUSB0"], 2, "usage"),
+                                    (["nothing.bin"], 1, "nothing.bin")):
+            got, err, calls = self.flash(*args, ACTIVE="active")
+            self.assertEqual((got, calls), (code, []), args)
+            self.assertIn(message, err)
+
+    def test_second_update_at_the_same_time(self):
+        code, err, calls = self.flash(self.image, ACTIVE="active", FAILS="flock *")
+        self.assertEqual((code, calls), (1, []))
+        self.assertIn("another mel007_flash.sh is running", err)
+
+    @unittest.skipUnless(shutil.which("flock"), "no flock")
+    def test_real_lock(self):
+        import fcntl
+        started = "systemd: systemctl start mel007-screen.service"
+        fake = self.write("bin/systemctl", '#!/bin/sh\necho "systemd: systemctl $*" >>"$CALLS"\n')
+        os.chmod(fake, 0o755)
+        path = os.path.dirname(fake) + os.pathsep + os.environ["PATH"]
+        # the end of the script frees the lock, however it comes
+        for signal, last in (("", "python3 /dev/mel007 ping"), ("HUP", self.STOP)):
+            code = self.flash(self.image, ACTIVE="active", REAL_FLOCK="1", SIGNAL=signal,
+                              PATH=path)[0]
+            self.assertEqual(code == 0, not signal)
+            end = time.monotonic() + 10
+            while started not in self.calls and time.monotonic() < end:
+                time.sleep(0.05)
+                with open(self.calls_file, encoding="utf-8") as f:
+                    self.calls = f.read().splitlines()
+            self.assertEqual(self.calls[-2:], [last, started])
+        with open(os.path.join(PI, "mel007_flash.sh"), "rb") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            code, err, calls = self.flash(self.image, REAL_FLOCK="1")
+        self.assertEqual((code, calls), (1, []))
+        self.assertIn("another mel007_flash.sh is running", err)
 
 
 if __name__ == "__main__":
