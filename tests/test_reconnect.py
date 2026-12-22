@@ -7,6 +7,7 @@ import importlib.util
 import itertools
 import os
 import random
+import subprocess
 import sys
 import types
 import unittest
@@ -219,6 +220,147 @@ class FakeSerial:
             if len(out) == size or clock.now > end - 1e-6:
                 return out
             clock.sleep(min(0.01, end - clock.now))
+
+
+class FakeX:
+    """An X server and as much of python-xlib as the bridge uses, whether
+    the real package is installed or not."""
+
+    class ConnectionClosedError(Exception):
+        """Like the errors in Xlib.error: nothing but an Exception."""
+
+    def __init__(self):
+        self.running = self.has_xtest = True
+        self.connections = []
+        self.pressed = False
+        self.clicks = []                # ("down" or "up", x, y)
+
+    def stop(self):
+        self.running = self.pressed = False
+        self.connections.clear()
+
+    def start(self):
+        self.running = True
+
+    def fake_input(self, display, kind, detail=0, x=0, y=0):
+        display.queue.append((kind, x, y))
+
+    def modules(self):
+        """What "from Xlib import ..." finds, for sys.modules."""
+        m = {name: types.ModuleType(name) for name in (
+            "Xlib", "Xlib.X", "Xlib.display", "Xlib.ext", "Xlib.ext.xtest")}
+        m["Xlib"].X, m["Xlib"].display = m["Xlib.X"], m["Xlib.display"]
+        m["Xlib"].ext, m["Xlib.ext"].xtest = m["Xlib.ext"], m["Xlib.ext.xtest"]
+        m["Xlib.X"].MotionNotify = "move"
+        m["Xlib.X"].ButtonPress, m["Xlib.X"].ButtonRelease = "down", "up"
+        m["Xlib.display"].Display = lambda name: FakeConnection(self, name)
+        m["Xlib.ext.xtest"].fake_input = self.fake_input
+        return m
+
+
+class FakeConnection:
+    """Xlib.display.Display: requests wait until sync() sends them, and only
+    then a lost connection shows up."""
+
+    def __init__(self, x, name):
+        if not x.running:
+            raise x.ConnectionClosedError("Can't connect to display %s" % name)
+        self.x, self.queue, self.pos = x, [], (0, 0)
+        x.connections.append(self)
+
+    def sync(self):
+        if self not in self.x.connections:
+            raise self.x.ConnectionClosedError("Display connection closed by server")
+        for kind, x, y in self.queue:
+            if kind == "move":
+                self.pos = x, y
+            else:
+                self.x.pressed = kind == "down"
+                self.x.clicks.append((kind,) + self.pos)
+        self.queue.clear()
+
+    def has_extension(self, name):
+        self.sync()
+        return name == "XTEST" and self.x.has_xtest
+
+    def close(self):
+        self.sync()
+        self.x.connections.remove(self)
+
+
+class PointerTest(unittest.TestCase):
+    def setUp(self):
+        self.x = FakeX()
+        patch = mock.patch.dict(sys.modules, self.x.modules())
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_clicks(self):
+        ptr = ms.make_pointer("auto", ":99")
+        self.assertIsInstance(ptr, ms.XTestPointer)
+        ptr.event("down", 10, 20)
+        self.assertTrue(self.x.pressed)
+        ptr.event("move", 11, 21)
+        ptr.event("up", 12, 22)
+        self.assertEqual(self.x.clicks, [("down", 10, 20), ("up", 12, 22)])
+        ptr.close()
+        self.assertEqual(self.x.connections, [])
+
+    def test_x_server_goes_away(self):
+        ptr = ms.XTestPointer(":99")
+        self.x.stop()
+        with self.assertRaisesRegex(RuntimeError, "X server: Display connection closed"):
+            ptr.event("down", 1, 2)
+        ptr.close()                     # does not raise
+        with self.assertRaisesRegex(RuntimeError, "X server :99: Can't connect"):
+            ms.make_pointer("auto", ":99")
+
+    def test_x_server_without_xtest(self):
+        self.x.has_xtest = False
+        with self.assertRaisesRegex(RuntimeError, "XTEST"):
+            ms.XTestPointer(":99")
+        self.assertEqual(self.x.connections, [])
+
+    def test_without_python_xlib(self):
+        with mock.patch.dict(sys.modules, Xlib=None):
+            with mock.patch.object(ms, "log"):
+                self.assertIsInstance(ms.make_pointer("auto", ":99"), ms.XdotoolPointer)
+            with self.assertRaises(ImportError):
+                ms.make_pointer("xtest", ":99")
+
+    def test_xdotool(self):
+        ptr = ms.XdotoolPointer(":99")
+        with mock.patch.object(ms.subprocess, "run") as run:
+            ptr.event("down", 10, 20)
+        self.assertEqual(run.call_args.args[0],
+                         ["xdotool", "mousemove", "10", "20", "mousedown", "1"])
+        self.assertEqual(run.call_args.kwargs["env"]["DISPLAY"], ":99")
+        self.assertTrue(run.call_args.kwargs["check"])
+        for error in (FileNotFoundError(2, "No such file or directory"),
+                      subprocess.TimeoutExpired("xdotool", run.call_args.kwargs["timeout"]),
+                      subprocess.CalledProcessError(1, "xdotool")):
+            with mock.patch.object(ms.subprocess, "run", side_effect=error):
+                with self.assertRaisesRegex(RuntimeError, "xdotool"):
+                    ptr.event("up", 10, 20)
+        ptr.close()
+
+    def test_uinput(self):
+        evdev = mock.MagicMock()
+        with mock.patch.dict(sys.modules, evdev=evdev):
+            ptr = ms.UinputTouch()
+            ptr.event("down", 1, 2)
+            ptr.close()
+            evdev.UInput.return_value.close.assert_called_once_with()
+            evdev.UInput.side_effect = Exception('"/dev/uinput" cannot be opened')
+            with self.assertRaisesRegex(RuntimeError, "uinput"):
+                ms.UinputTouch()
+
+
+@unittest.skipUnless(importlib.util.find_spec("Xlib"), "python-xlib is not installed")
+class RealXlibTest(unittest.TestCase):
+    def test_no_x_server(self):
+        with self.assertRaisesRegex(RuntimeError, "X server :987: "):
+            ms.make_pointer("auto", ":987")
 
 
 class LineTest(unittest.TestCase):

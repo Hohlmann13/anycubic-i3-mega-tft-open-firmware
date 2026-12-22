@@ -17,6 +17,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import argparse
 import collections
+import contextlib
 import json
 import mmap
 import os
@@ -371,29 +372,60 @@ class TouchFilter:
         return events
 
 
-class XTestPointer:
+@contextlib.contextmanager
+def pointer_errors(what):
+    """Makes every error a RuntimeError, which the bridge answers with a new
+    start. The errors of python-xlib and evdev are plain Exceptions without
+    a common class."""
+    try:
+        yield
+    except Exception as e:
+        raise RuntimeError("%s: %s" % (what, e)) from e
+
+
+class Pointer:
+    """Where the touches go. event() raises RuntimeError if they do not
+    arrive, close() never raises."""
+
+    def close(self):
+        pass
+
+
+class XTestPointer(Pointer):
     """Mouse clicks into the X server through the XTEST extension."""
 
     def __init__(self, display):
+        # outside of pointer_errors(): make_pointer() waits for ImportError
         from Xlib import X
         from Xlib import display as xdisplay
         from Xlib.ext import xtest
         self.X, self.xtest = X, xtest
-        self.d = xdisplay.Display(display)
-        if not self.d.has_extension("XTEST"):
-            raise RuntimeError("X server %s has no XTEST" % display)
+        with pointer_errors("X server %s" % display):
+            self.d = xdisplay.Display(display)
+            if not self.d.has_extension("XTEST"):
+                self.close()
+                raise RuntimeError("no XTEST extension")
 
     def event(self, kind, x, y):
-        self.xtest.fake_input(self.d, self.X.MotionNotify, x=x, y=y)
-        if kind == "down":
-            self.xtest.fake_input(self.d, self.X.ButtonPress, 1)
-        elif kind == "up":
-            self.xtest.fake_input(self.d, self.X.ButtonRelease, 1)
-        self.d.sync()
+        with pointer_errors("X server"):
+            self.xtest.fake_input(self.d, self.X.MotionNotify, x=x, y=y)
+            if kind == "down":
+                self.xtest.fake_input(self.d, self.X.ButtonPress, 1)
+            elif kind == "up":
+                self.xtest.fake_input(self.d, self.X.ButtonRelease, 1)
+            self.d.sync()
+
+    def close(self):
+        try:
+            self.d.close()
+        except Exception:               # most likely the server is gone
+            pass
 
 
-class XdotoolPointer:
+class XdotoolPointer(Pointer):
     """Fallback without python3-xlib: one xdotool call per event."""
+
+    TIMEOUT = 2.0                       # it waits for a hanging X for ever
 
     def __init__(self, display):
         self.env = dict(os.environ, DISPLAY=display)
@@ -404,10 +436,11 @@ class XdotoolPointer:
             cmd += ["mousedown", "1"]
         elif kind == "up":
             cmd += ["mouseup", "1"]
-        subprocess.run(cmd, env=self.env, check=False)
+        with pointer_errors("xdotool"):
+            subprocess.run(cmd, env=self.env, check=True, timeout=self.TIMEOUT)
 
 
-class UinputTouch:
+class UinputTouch(Pointer):
     """A Linux touchscreen device (python3-evdev), for an X server with
     libinput (Xorg) instead of Xvfb. Untested."""
 
@@ -419,18 +452,26 @@ class UinputTouch:
             e.EV_ABS: [(e.ABS_X, AbsInfo(0, 0, WIDTH - 1, 0, 0, 0)),
                        (e.ABS_Y, AbsInfo(0, 0, HEIGHT - 1, 0, 0, 0))],
         }
-        self.ui = UInput(caps, name="MEL007 Touch", input_props=[e.INPUT_PROP_DIRECT])
+        with pointer_errors("uinput"):
+            self.ui = UInput(caps, name="MEL007 Touch", input_props=[e.INPUT_PROP_DIRECT])
 
     def event(self, kind, x, y):
         e = self.e
-        self.ui.write(e.EV_ABS, e.ABS_X, x)
-        self.ui.write(e.EV_ABS, e.ABS_Y, y)
-        if kind in ("down", "up"):
-            self.ui.write(e.EV_KEY, e.BTN_TOUCH, 1 if kind == "down" else 0)
-        self.ui.syn()
+        with pointer_errors("uinput"):
+            self.ui.write(e.EV_ABS, e.ABS_X, x)
+            self.ui.write(e.EV_ABS, e.ABS_Y, y)
+            if kind in ("down", "up"):
+                self.ui.write(e.EV_KEY, e.BTN_TOUCH, 1 if kind == "down" else 0)
+            self.ui.syn()
+
+    def close(self):
+        try:
+            self.ui.close()             # else the device stays until the end
+        except Exception:
+            pass
 
 
-class NoPointer:
+class NoPointer(Pointer):
     def __init__(self, _display=None):
         self.events = []
 
@@ -542,7 +583,7 @@ def cmd_run(args):
     fb_path = os.path.join(args.fbdir, "Xvfb_screen0")
     last_error = None
     while True:
-        dev = fb = None
+        dev = fb = pointer = None
         try:
             dev, name = open_display(args.port)
             log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
@@ -566,7 +607,7 @@ def cmd_run(args):
                 last_error = msg
             time.sleep(2)
         finally:
-            for obj in (dev, fb):
+            for obj in (pointer, dev, fb):
                 if obj is not None:
                     try:
                         obj.close()
