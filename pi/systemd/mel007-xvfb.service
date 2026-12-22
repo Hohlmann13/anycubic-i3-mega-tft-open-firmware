@@ -1,9 +1,14 @@
 # Virtual X screen for KlipperScreen; its picture lives in
 # /run/mel007/Xvfb_screen0, where mel007-screen.service reads it.
 # Depth 16 = RGB565, the display's own format.
+#
+# KlipperScreen and mel007-screen require this unit: when it is started
+# again after a crash, systemd restarts both of them with it. If it gave
+# up, they would stay down as well, so it tries for ever.
 [Unit]
 Description=Virtual X screen (480x320, or 320x480 when rotated) for the MEL007 display
 Before=KlipperScreen.service mel007-screen.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -13,7 +18,10 @@ Environment=MEL007_SIZE=480x320
 EnvironmentFile=-/etc/default/mel007
 ExecStart=/usr/bin/Xvfb :99 -screen 0 ${MEL007_SIZE}x16 -fbdir /run/mel007 -nolisten tcp -nocursor
 Restart=always
-RestartSec=1
+# KlipperScreen restarts after 2 s and starts this unit with it. A shorter
+# time here would only cut off its slow start again and again while Xvfb
+# keeps failing.
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
