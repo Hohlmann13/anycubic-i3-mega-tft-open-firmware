@@ -205,10 +205,7 @@ echo "== udev (USB: /dev/mel007) and serial port access"
 sudo install -m 644 "$SRC/99-mel007.rules" "$RULE"
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=tty
-if ! id -nG "$ME" | grep -qw dialout; then
-    sudo usermod -a -G dialout "$ME"
-    echo "Added $ME to group dialout: reboot once before testing."
-fi
+id -nG "$ME" | grep -qw dialout || sudo usermod -a -G dialout "$ME"
 
 echo "== start"
 # The drop-in comes last: up to here KlipperScreen is as it was.
@@ -224,9 +221,19 @@ cat <<EOF
 
 Done. Port: $PORT, rotation: $(get_default MEL007_ROTATE) (see /etc/default/mel007).
   Logs:         journalctl -u mel007-screen -f
-  Calibrate:    sudo systemctl stop mel007-screen
-                python3 $HERE/mel007_screen.py calibrate --port $PORT
-                sudo systemctl start mel007-screen
-  Test picture: python3 $HERE/mel007_screen.py pattern --port $PORT
   Firmware:     $HERE/mel007_flash.sh <firmware.bin>
+  These need the port for themselves, so stop the service around them:
+                sudo systemctl stop mel007-screen
+  Calibrate:    python3 $HERE/mel007_screen.py calibrate --port $PORT
+  Test picture: python3 $HERE/mel007_screen.py pattern --port $PORT
+                sudo systemctl start mel007-screen
 EOF
+# without a name id shows the groups of this login, not those of the user
+if ! id -nG | grep -qw dialout; then
+    cat <<EOF
+
+$ME is new in the group dialout. The service can use the port already; the
+commands above get "permission denied" until you reboot (or log out
+everywhere and in again).
+EOF
+fi

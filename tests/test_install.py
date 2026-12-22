@@ -310,6 +310,15 @@ class InstallTest(ScriptTest):
                 self.assertIn("systemd cannot start", err)
                 self.assertIn("/%s/env" % name, err)
 
+    def test_group_dialout(self):
+        out = self.install(USER_GROUPS="pi tty", LOGIN_GROUPS="pi tty")
+        self.assertIn("sudo usermod -a -G dialout pi", self.calls)
+        self.assertIn("reboot", out)
+        # second run before the reboot: in the group, but this login is older
+        out = self.install(LOGIN_GROUPS="pi tty")
+        self.assertFalse([c for c in self.calls if "usermod" in c])
+        self.assertIn("reboot", out)
+
 
 class UninstallTest(ScriptTest):
     def uninstall(self, **env):
