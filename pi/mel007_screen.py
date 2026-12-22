@@ -21,6 +21,7 @@ import contextlib
 import json
 import mmap
 import os
+import signal
 import struct
 import subprocess
 import sys
@@ -508,11 +509,17 @@ def make_pointer(kind, display):
 
 # ---- the bridge ----
 
+class Stopped(Exception):
+    """should_stop() said so in the middle of a picture."""
+
+
 class Bridge:
     def __init__(self, dev, source, touch_filter=None, pointer=None,
-                 max_fps=20.0, band=16, touch_interval=0.02, rotate=0):
+                 max_fps=20.0, band=16, touch_interval=0.02, rotate=0,
+                 should_stop=lambda: False):
         self.dev, self.source = dev, source
         self.rotate = rotate
+        self.should_stop = should_stop
         self.touch_filter, self.pointer = touch_filter, pointer
         self.period = 1.0 / max_fps
         self.band = band
@@ -532,7 +539,7 @@ class Bridge:
             try:
                 for r in rects:
                     self.bytes_sent += send_rect(self.dev, cur, *r,
-                                                 between=self.poll_touch)
+                                                 between=self.between_pieces)
             except BaseException:
                 self.shown = None
                 raise
@@ -540,6 +547,13 @@ class Bridge:
             self.updates += 1
             del shown
         return rects
+
+    def between_pieces(self):
+        """A large picture takes up to 5 s over J1. Touches do not wait for
+        its end, and neither does the end of the service."""
+        if self.should_stop():
+            raise Stopped
+        self.poll_touch()
 
     def poll_touch(self, force=False):
         if self.touch_filter is None:
@@ -568,8 +582,8 @@ class Bridge:
             except RuntimeError:        # X is gone, and the button with it
                 pass
 
-    def loop(self, should_stop=lambda: False):
-        while not should_stop():
+    def loop(self, ended=lambda: False):
+        while not (self.should_stop() or ended()):
             t = time.monotonic()
             self.update()
             self.poll_touch(force=True)
@@ -618,7 +632,7 @@ def show_screen(args, cal, connected, should_stop):
         # wait_release: a finger that stays on the screen while the bridge
         # starts over must not click a second time
         bridge = Bridge(dev, fb, TouchFilter(cal, wait_release=True), pointer,
-                        max_fps=args.fps, rotate=args.rotate)
+                        max_fps=args.fps, rotate=args.rotate, should_stop=should_stop)
         bridge.update()
         connected()
         log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
@@ -630,7 +644,7 @@ def show_screen(args, cal, connected, should_stop):
                 "(MEL007_SIZE in /etc/default/mel007)" % ((args.rotate,) + x_size(args.rotate)))
         if args.pointer == "auto" and isinstance(pointer, XdotoolPointer):
             log("python3-xlib missing, using xdotool")
-        bridge.loop(should_stop=lambda: should_stop() or fb.replaced())
+        bridge.loop(ended=fb.replaced)
         if not should_stop():
             log("Xvfb restarted, reopening")
     finally:
@@ -642,9 +656,11 @@ def show_screen(args, cal, connected, should_stop):
 
 
 def cmd_run(args, should_stop=lambda: False):
-    """The service: whatever happens to the display, its cable or the X
-    server, it starts over until everything works again. should_stop() is
-    for the tests."""
+    """Whatever happens to the display, its cable or the X server, this
+    starts over until everything works again. It ends when should_stop()
+    says so, after what is under way: about 1 s for a piece of a picture
+    over J1, 5 s if the display takes no data, 10 s if its firmware does
+    not start."""
     cal, calibrated = Calibration.load(args.calibration)
     if not calibrated:
         log("no calibration in %s, using a guess (run 'calibrate')" % args.calibration)
@@ -652,6 +668,8 @@ def cmd_run(args, should_stop=lambda: False):
     while not should_stop():
         try:
             show_screen(args, cal, known.clear, should_stop)
+        except Stopped:
+            return
         except PORT_ERRORS + (ValueError, RuntimeError) as e:
             msg = "%s: %s" % (type(e).__name__, e)
             if msg not in known:            # do not fill the journal
@@ -659,7 +677,21 @@ def cmd_run(args, should_stop=lambda: False):
                 known.add(msg)
             # the port is closed by now: a display that was unplugged can
             # come back under its old name
-            time.sleep(2)
+            for _ in range(20):
+                if not should_stop():
+                    time.sleep(0.1)
+
+
+def run_service(args):
+    """cmd_run() until "systemctl stop". Without a handler SIGTERM would end
+    the program on the spot: the mouse button could stay pressed, and Linux
+    would wait up to 30 s for data that a hanging display does not take
+    (kernels before 6.6 do so over USB in any case, see Mel007.close()).
+    The handler only leaves a note, because an exception in the middle of an
+    X request makes python-xlib wait for ever at the next one."""
+    stop = []
+    signal.signal(signal.SIGTERM, lambda signum, frame: stop.append(signum))
+    cmd_run(args, should_stop=lambda: bool(stop))
 
 
 class ArraySource:
@@ -801,7 +833,8 @@ def make_parser():
 
 def main(argv=None):
     args = make_parser().parse_args(argv)
-    {"run": cmd_run, "calibrate": cmd_calibrate, "pattern": cmd_pattern}[args.command](args)
+    {"run": run_service, "calibrate": cmd_calibrate,
+     "pattern": cmd_pattern}[args.command](args)
     return 0
 
 

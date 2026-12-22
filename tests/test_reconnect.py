@@ -7,6 +7,7 @@ import importlib.util
 import itertools
 import os
 import random
+import signal
 import subprocess
 import sys
 import tempfile
@@ -639,13 +640,27 @@ class ReconnectTest(LineTest):
 
     # ---- running the bridge ----
 
+    def options(self, *more):
+        return ["run", "--port", "/dev/mel007", "--fbdir", self.fbdir, "--fps", "5",
+                "--calibration", os.path.join(self.fbdir, "none.json"), *more]
+
     def run_bridge(self, seconds, *options):
-        args = ms.make_parser().parse_args(
-            ["run", "--port", "/dev/mel007", "--fbdir", self.fbdir, "--fps", "5",
-             "--calibration", os.path.join(self.fbdir, "none.json")] + list(options))
+        args = ms.make_parser().parse_args(self.options(*options))
         end = self.clock.now + seconds
         ms.cmd_run(args, should_stop=lambda: self.clock.now >= end)
-        # nothing stays open or pressed
+        self.assert_cleaned_up()
+
+    def run_until_sigterm(self, seconds):
+        """Returns how long the program goes on after "systemctl stop"."""
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        end = self.clock.now + seconds
+        self.clock.after(seconds, lambda: signal.raise_signal(signal.SIGTERM))
+        self.assertEqual(ms.main(self.options()), 0)
+        self.assert_cleaned_up()
+        return self.clock.now - end
+
+    def assert_cleaned_up(self):
+        """Nothing stays open or pressed."""
         self.assertFalse(any(p.is_open for p in self.line.ports))
         self.assertTrue(all(fb.f.closed for fb in self.framebuffers))
         self.assertEqual(self.x.connections, [])
@@ -838,8 +853,41 @@ class ReconnectTest(LineTest):
 
     def test_stopped_while_touched(self):
         self.tap(1, seconds=5)
-        self.run_bridge(2)
+        self.assertLess(self.run_until_sigterm(2), 0.3)
         self.assert_clicks(1)
+
+    def test_stopped_during_a_large_picture(self):
+        """Ends after the piece on its way, 64 KB or 1.1 s over J1."""
+        self.clock.after(1, lambda: self.draw(self.noise(1)))
+        self.assertLess(self.run_until_sigterm(1.3), 1.2)
+        self.start_x(self.noise(2))             # and during the first one
+        self.assertLess(self.run_until_sigterm(0.3), 1.2)
+        self.assertNotIn("retrying", " ".join(self.logs))
+
+    def test_touched_during_a_large_picture(self):
+        """Two readings between its pieces are enough for a click."""
+        self.clock.after(1, lambda: self.draw(self.noise(1)))
+        self.tap(1.5, seconds=4)
+        self.clock.after(4.5, lambda: self.assertTrue(self.x.pressed))
+        self.clock.after(4.5, lambda: self.assertFalse(
+            np.array_equal(self.sim.fb, self.picture)))
+        self.run_bridge(7)
+        self.assert_shown()
+        self.assert_clicks(1)
+
+    def test_stopped_while_the_firmware_does_not_start(self):
+        self.sim.aprom[:3000] = base.UpdateTest.image(3000)
+        self.sim.bootloader, self.sim.restart_time = True, 1000
+        self.assertLess(self.run_until_sigterm(1), 10)
+
+    def test_stopped_while_the_display_is_missing(self):
+        self.line.unplug()
+        self.assertLess(self.run_until_sigterm(3.5), 0.2)
+
+    def test_stopped_while_the_display_hangs(self):
+        self.clock.after(1, lambda: self.draw(self.noise(1)))
+        self.clock.after(1.3, lambda: setattr(self.line, "hang", True))
+        self.assertLess(self.run_until_sigterm(1.5), mh.WRITE_TIMEOUT)
 
     def test_xdotool_instead_of_xlib(self):
         """Said once, not at every attempt."""
