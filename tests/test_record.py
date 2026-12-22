@@ -681,6 +681,17 @@ class JournalTest(RecordCase):
         self.at(1, self.pi.log, "mel007-screen.service: Consumed 25min CPU time.", 5)
         self.assertResult(self.record(), 1, "FAILED +journal: 6 errors in 10 new lines")
 
+    def test_texts_of_the_bridge(self):
+        """The recorder looks for these. If the bridge says it in another way
+        one day, the recorder would no longer see any problem."""
+        with open(os.path.join(ROOT, "pi", "mel007_screen.py"), encoding="utf-8") as f:
+            bridge = f.read()
+        self.assertIn('; retrying every 2 s"', bridge)
+        self.assertIn('log("display: %s on %s', bridge)
+        self.assertIn('log("framebuffer: %s', bridge)
+        self.assertTrue(os.path.exists(
+            os.path.join(ROOT, "pi", "systemd", rec.SERVICE + ".service")))
+
     def test_lost_display_before_the_start(self):
         """The bridge reports it only once, so nothing new would come."""
         self.pi.log(self.LOST)
