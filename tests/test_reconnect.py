@@ -84,11 +84,20 @@ class Line:
 
     def __init__(self, clock, sim):
         self.clock, self.sim, sim.line = clock, sim, self
+        self.ports = []                 # every serial.Serial() so far
         self.device = None              # a new object each time it is plugged in
+        self.number = None              # N in /dev/ttyACMN
         self.hang = False               # takes no data, sends none
         self.plug()
 
+    def serial(self):
+        self.ports.append(FakeSerial(self))
+        return self.ports[-1]
+
     def plug(self):
+        """The display gets the lowest number that no open port holds."""
+        held = {p.number for p in self.ports if p.is_open}
+        self.number = min(set(range(9)) - held)
         self.device = object()
 
     def unplug(self):
@@ -106,7 +115,7 @@ class FakeSerial:
 
     def __init__(self, line):
         self.line = line
-        self.device = None              # the one that was there at open()
+        self.device = self.number = None    # what was there at open()
         self.port = self.baudrate = self.write_timeout = None
         self.dtr = self.rts = True
         self.is_open = False
@@ -135,9 +144,11 @@ class FakeSerial:
     def open(self):
         if self.is_open:
             raise serial.SerialException("Port is already open.")
-        if self.line.device is None:
+        if self.line.device is None or self.port not in (
+                "/dev/mel007", "/dev/ttyACM%d" % self.line.number):
             raise serial.SerialException(2, "could not open port %s" % self.port)
-        self.device, self.unsent, self.is_open = self.line.device, 0, True
+        self.device, self.number = self.line.device, self.line.number
+        self.unsent, self.is_open = 0, True
 
     def close(self):
         if self.is_open:
@@ -200,20 +211,15 @@ class LineTest(unittest.TestCase):
         self.clock = EventClock()
         self.sim = UsbDisplay(usb=True, pal=True)
         self.line = Line(self.clock, self.sim)
-        self.ports = []
         for patch in (mock.patch.object(mh, "time", self.clock),
                       mock.patch.object(ms, "time", self.clock),
-                      mock.patch.object(serial, "Serial", self.new_port),
+                      mock.patch.object(serial, "Serial", self.line.serial),
                       mock.patch.object(mh, "PORT_ERRORS",
                                         mh.PORT_ERRORS + (TermiosError,)),
                       mock.patch.object(ms, "PORT_ERRORS",
                                         ms.PORT_ERRORS + (TermiosError,))):
             patch.start()
             self.addCleanup(patch.stop)
-
-    def new_port(self):
-        self.ports.append(FakeSerial(self.line))
-        return self.ports[-1]
 
 
 class PortTest(LineTest):
@@ -239,7 +245,7 @@ class PortTest(LineTest):
         with self.assertRaises(serial.SerialTimeoutException):
             dev.blit(0, 0, W, H, bytes(2 * W * H))
         dev.close()
-        self.assertFalse(self.ports[0].is_open)
+        self.assertFalse(self.line.ports[0].is_open)
         self.assertAlmostEqual(self.clock.now - start, mh.WRITE_TIMEOUT, places=1)
 
     def test_longest_frames_have_time_enough(self):
@@ -252,17 +258,17 @@ class PortTest(LineTest):
         self.line.hang = True
         with self.assertRaises(serial.SerialTimeoutException):
             dev.ping_raw()              # the kernel takes it, the display does not
-        self.assertGreater(self.ports[0].unsent, 0)
+        self.assertGreater(self.line.ports[0].unsent, 0)
         start = self.clock.now
         dev.close()
-        self.assertFalse(self.ports[0].is_open)
+        self.assertFalse(self.line.ports[0].is_open)
         self.assertEqual(self.clock.now, start)
 
     def test_close_never_raises(self):
         dev = mh.Mel007("/dev/mel007")
         self.line.unplug()
         dev.close()
-        self.assertFalse(self.ports[0].is_open)
+        self.assertFalse(self.line.ports[0].is_open)
         dev.close()                     # and once more
         dev = mh.Mel007(None, ser=mock.Mock(**{
             "reset_output_buffer.side_effect": TermiosError(5, "Input/output error"),
@@ -275,7 +281,7 @@ class PortTest(LineTest):
                                side_effect=TermiosError(5, "Input/output error")):
             with self.assertRaises(TermiosError):
                 mh.Mel007("/dev/mel007")
-        self.assertFalse(self.ports[0].is_open)
+        self.assertFalse(self.line.ports[0].is_open)
 
     def test_update_whenever_the_port_vanishes(self):
         """The display restarts a moment after it answered: the port can go
@@ -291,6 +297,18 @@ class PortTest(LineTest):
                                  self.sim.fw_name)
                 self.assertEqual(self.sim.aprom[:len(image)], image)
                 self.assertEqual(dev.ser.timeout, 3.0)
+
+    def test_update_keeps_the_port_number(self):
+        """/dev/ttyACM0 must not become /dev/ttyACM1 during an update, no
+        matter how fast the display is back."""
+        image = base.UpdateTest.image(3000)
+        for delay, away in ((0.01, 0.2), (0.01, 2.0), (0.4, 0.2), (0.7, 0.1)):
+            with self.subTest(delay=delay, away=away):
+                self.sim.restart_delay, self.sim.restart_time = delay, away
+                dev = mh.Mel007("/dev/ttyACM0")
+                dev.flash_firmware(image, log=lambda s: None)
+                dev.close()
+                self.assertEqual(self.line.number, 0)
 
 
 if __name__ == "__main__":

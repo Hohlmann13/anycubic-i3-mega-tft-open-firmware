@@ -175,27 +175,33 @@ class Mel007:
             self.close()
             self.ser.timeout = t
 
+    def _restart(self, cmd, pause):
+        """Sends a command that restarts the display and lets go of the port
+        at once. Over USB the port goes away then and comes back, and as
+        long as somebody holds the old one, Linux gives the new one another
+        number: /dev/ttyACM0 would be gone for good."""
+        self.request(cmd)
+        self.close()
+        time.sleep(pause)
+
     def _wait_for(self, bootloader, timeout=10.0):
-        """After the display restarts, pings until the firmware (or the
-        bootloader) answers. Over USB the serial port goes away for a moment
-        and comes back, so it is reopened after errors."""
+        """After the display restarts, opens the port again and pings until
+        the firmware (or the bootloader) answers."""
         end = time.time() + timeout
         saved = self.ser.timeout
         self._set_timeout(0.5)
         try:
             while time.time() < end:
                 try:
+                    if not self.ser.is_open:
+                        self._open()
                     self.ser.reset_input_buffer()
                     name, flags = self.ping_raw()
                     if bool(flags & FLAG_BOOTLOADER) == bootloader:
                         return name
                 except (Mel007Error,) + PORT_ERRORS:
+                    self.close()            # at once, see _restart()
                     time.sleep(0.3)
-                    self.close()
-                    try:
-                        self._open()
-                    except PORT_ERRORS:
-                        pass
         finally:
             self._set_timeout(saved)
         raise Mel007Error("%s does not answer"
@@ -226,16 +232,14 @@ class Mel007:
     def run_firmware(self):
         """In the bootloader: start the firmware and wait until it answers.
         Raises Mel007Error if the APROM holds no valid firmware."""
-        self.request(CMD_RUN)
-        time.sleep(0.5)
+        self._restart(CMD_RUN, 0.5)
         return self._wait_for(False)
 
     def enter_bootloader(self):
         name, flags = self.ping_raw()
         if flags & FLAG_BOOTLOADER:
             return name
-        self.request(CMD_BOOTLOADER)
-        time.sleep(0.3)
+        self._restart(CMD_BOOTLOADER, 0.3)
         return self._wait_for(True)
 
     def _write_flash(self, addr, data):
