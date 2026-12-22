@@ -56,21 +56,39 @@ USB is the fastest link and also powers the display: one cable is enough.
    ```
    (X11 backend, no NetworkManager, service not started yet.) Its warning
    that no screen was found does not matter: the bridge provides one.
-2. Clone this repository on the Pi, then:
+2. Clone this repository on the Pi as the same user and run the installer:
    ```
-   ./pi/install_mel007.sh              # USB (J5)
-   ./pi/install_mel007.sh /dev/serial0 # or any other port
+   git clone https://github.com/Hohlmann13/anycubic-i3-mega-tft-open-firmware.git
+   cd anycubic-i3-mega-tft-open-firmware
+   ./pi/install_mel007.sh
    ```
+   This is for a display on USB (J5). For any other port, name it in the
+   last line: `./pi/install_mel007.sh /dev/serial0`.
+
    The script installs `xvfb python3-numpy python3-serial python3-xlib
    xdotool`, creates `mel007-xvfb.service` and `mel007-screen.service`,
    redirects the existing `KlipperScreen.service` to display `:99` with a
    drop-in (Moonraker can still restart it), installs the udev rule and
    adds the user to the `dialout` group. It expects KlipperScreen in
-   `~/KlipperScreen` with its environment in `~/.KlipperScreen-env`;
-   override with `KLIPPERSCREEN_DIR` and `KLIPPERSCREEN_VENV`.
-3. Port and extra options live in `/etc/default/mel007`, for example
-   `MEL007_ARGS="--fps 15"`.
-4. Uninstall: `./pi/install_mel007.sh --uninstall`.
+   `~/KlipperScreen` with its environment in `~/.KlipperScreen-env`. For
+   other places set `KLIPPERSCREEN_DIR` and `KLIPPERSCREEN_VENV`, every
+   time you run it: the script does not store them.
+3. If it says that you are new in the group `dialout`, reboot before you
+   use the port yourself (calibration, test pattern, `mel007_flash.sh`).
+   The screen works without that.
+4. Port and extra options live in `/etc/default/mel007`, for example
+   `MEL007_ARGS="--fps 15"`. After a change by hand:
+   `sudo systemctl restart mel007-screen`.
+
+Run the script again after a `git pull` and after moving the folder, since
+the services run from there. It renews everything it has installed and
+keeps the settings. If it stops half-way (no network, for example), it
+says so and can simply run again; KlipperScreen moves to the display only
+in its last step.
+
+Uninstall: `./pi/install_mel007.sh --uninstall`. KlipperScreen then runs
+on its own X server again. The settings, the calibration, the packages and
+the group stay; the script prints how to remove them.
 
 Logs: `journalctl -u mel007-screen -f`. If the display is missing, the
 service waits and retries every 2 s. If the display waits in the
@@ -164,13 +182,34 @@ Sends a test pattern and measures the transfer (on Windows: `--port COMx`).
 
 ## Firmware updates from the Pi
 
+Take the newest version on the
+[releases page](https://github.com/Hohlmann13/anycubic-i3-mega-tft-open-firmware/releases)
+that has a `mel007.bin`, and check the download:
+
+```
+version=v0.5.0      # the one you have picked
+url=https://github.com/Hohlmann13/anycubic-i3-mega-tft-open-firmware/releases/download/$version
+mkdir -p firmware/build
+cd firmware/build
+rm -f mel007.bin SHA256SUMS      # or a failed download would leave the old ones
+curl -fL -O "$url/mel007.bin" -O "$url/SHA256SUMS"
+grep mel007.bin SHA256SUMS | sha256sum -c      # must say: mel007.bin: OK
+cd ../..
+```
+
+Then write it to the display (a firmware you have built yourself is in the
+same place):
+
 ```
 ./pi/mel007_flash.sh firmware/build/mel007.bin
 ```
 
 Stops the service, writes the firmware through the bootloader (verified
-and started) and starts the service again. Rescue for a hanging firmware
-is described in [jailbreak.md](jailbreak.md#9-rescue-without-a-debugger).
+and started) and starts the service again, also if the update fails or the
+connection to the Pi breaks off. After an interrupted update the display
+waits in the bootloader and usually keeps its last picture: run the
+command again. Rescue for a hanging firmware is described in
+[jailbreak.md](jailbreak.md#9-rescue-without-a-debugger).
 
 ## How the bridge works
 
