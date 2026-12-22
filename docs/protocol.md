@@ -115,8 +115,12 @@ reference decoder.
   32,763 pixels. `mel007_host.py` splits larger images by rows.
 * TOUCH: a is the position on layer PA0/PA2, b on layer PA1/PA3. The host
   does the calibration (see [hardware.md](hardware.md#touch)).
-* RAW passes commands to the panel unchanged, for example `0x36` (MADCTL)
-  for another orientation or `0x21`/`0x20` to invert the colours.
+* RAW is for diagnosis: it passes a command with up to 63 data bytes to the
+  panel unchanged, for example `0x36` (MADCTL) for another orientation or
+  `0x21`/`0x20` to invert the colours. The display does not check it, and
+  nothing takes it back: afterwards the picture may be mirrored, in wrong
+  colours, in the wrong place or dark until the display is switched off and
+  on. The bridge does not use it.
 * PING and TOUCH ignore a payload. BOOTLOADER does too, but refuses one of
   more than 64 bytes with status 3.
 * BEEP plays the tone and answers when it is over; until then the display
