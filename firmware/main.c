@@ -247,12 +247,22 @@ static void reply(uint8_t cmd, uint8_t status, const uint8_t *p, uint16_t len)
 
 /* ---- buzzer on PA12 (drives Q1) ---- */
 
+#define BEEP_MAX_MS     2000    /* the display does nothing else meanwhile */
+#define BEEP_MIN_HZ     100
+#define BEEP_MAX_HZ     5000
+
 /* Plays whole periods, at least one, so that the pin is low again afterwards:
  * the length is rounded to them. */
 static void beep(uint32_t ms, uint32_t freq)
 {
     if (!freq)
         freq = 2700;
+    if (freq < BEEP_MIN_HZ)
+        freq = BEEP_MIN_HZ;
+    if (freq > BEEP_MAX_HZ)
+        freq = BEEP_MAX_HZ;
+    if (ms > BEEP_MAX_MS)
+        ms = BEEP_MAX_MS;
     uint32_t periods = (ms * freq + 500) / 1000;
     if (ms && !periods)
         periods = 1;

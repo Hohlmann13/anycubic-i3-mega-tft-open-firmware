@@ -21,6 +21,9 @@ ST_OK, ST_CRC, ST_UNKNOWN, ST_ARGS, ST_FLASH = 0, 1, 2, 3, 6
 class Mel007Sim:
     """Fake serial port with a display behind it."""
 
+    BEEP_MS = 2000                          # longest tone; 65535 up to firmware 0.4.0
+    BEEP_HZ = (100, 5000)
+
     def __init__(self, fw_name="MEL007-FW 0.3", bl_name="MEL007-BL 0.1",
                  usb=False, touch_script=None, pal=False):
         self.fw_name, self.bl_name, self.usb = fw_name, bl_name, usb
@@ -35,7 +38,7 @@ class Mel007Sim:
         self.is_open = True
         self.touch_script = touch_script    # callable or iterable of samples
         self.texts = []                     # (x, y, text), without what is cut off
-        self.beeps = []
+        self.beeps = []                     # (ms, Hz) of the tones that sound
         self.frames = {}                    # command -> count
         self.rx_bytes = 0
         self.rle_pixel_errors = 0           # RLE streams with a wrong length
@@ -195,7 +198,10 @@ class Mel007Sim:
         elif cmd == mh.CMD_BEEP:
             if len(p) != 4:
                 return self._reply(cmd, ST_ARGS)
-            self.beeps.append(struct.unpack("<2H", p))
+            ms, hz = struct.unpack("<2H", p)
+            if ms:
+                low, high = self.BEEP_HZ
+                self.beeps.append((min(ms, self.BEEP_MS), min(max(hz or 2700, low), high)))
             self._reply(cmd, ST_OK)
         elif cmd == mh.CMD_TEXT:
             if not 10 <= len(p) <= 60:

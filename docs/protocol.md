@@ -119,10 +119,14 @@ reference decoder.
   for another orientation or `0x21`/`0x20` to invert the colours.
 * PING and TOUCH ignore a payload. BOOTLOADER does too, but refuses one of
   more than 64 bytes with status 3.
-* BEEP plays the tone and answers when it is over. It plays whole periods,
-  at least one, so a tone can be up to half a period shorter or longer, and a
-  very short one lasts one period. Firmware up to 0.4.0 plays every tone
-  about three times too low and three times too long (simulated).
+* BEEP plays the tone and answers when it is over; until then the display
+  does nothing else. A tone lasts at most 2000 ms and has 100 to 5000 Hz.
+  Values beyond that are not an error, the nearest one that is allowed
+  sounds. Frequency 0 stands for 2700 Hz, duration 0 makes no sound. The
+  display plays whole periods, at least one, so a tone can be up to half a
+  period shorter or longer, and a very short one lasts one period. Firmware
+  up to 0.4.0 has no limits and plays every tone about three times too low
+  and three times too long (simulated).
 * TEXT knows upper case letters, digits and punctuation (5×7 font,
   scale 1 = 6×8 pixels per character); lower case is shown as upper case,
   everything else as a question mark; a 0 byte ends the text. The scale is at

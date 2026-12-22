@@ -469,6 +469,19 @@ class ToneTest(FirmwareTest):
                     self.assertAlmostEqual(sounds, ms, delta=0.05 * ms)
                     np.testing.assert_allclose(self.tone(result, got), (sounds, hz), rtol=0.003)
 
+    def test_limits(self):
+        """No tone blocks the display for long. The model knows what sounds."""
+        asked = [(65535, 65535), (2001, 5001), (100, 99), (50, 1), (0, 440), (50, 0), (0, 0)]
+        requests = [beep(*tone) for tone in asked]
+        result = self.simulate([chipsim.Request(request, timeout_ms=2100) for request in requests])
+        self.assertEqual([got.raw for got in result.answers], [answer(mh.CMD_BEEP)] * len(asked))
+        model = Mel007Sim()
+        model.write(b"".join(requests))
+        self.assertEqual(model.beeps, [(2000, 5000), (2000, 5000), (100, 100), (50, 100),
+                                       (50, 2700)])
+        heard = [self.tone(result, got) for got in result.answers]
+        np.testing.assert_allclose([tone for tone in heard if tone[0]], model.beeps, rtol=0.01)
+
     def test_short_tones(self):
         """Whole periods, and at least one of them."""
         tones = [(1, 100), (8, 300), (1, 5000), (0, 440)]
