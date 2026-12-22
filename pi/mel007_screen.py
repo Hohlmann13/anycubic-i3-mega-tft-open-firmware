@@ -776,10 +776,10 @@ def wait_tap(dev, timeout=30.0, poll=0.02):
             run += 1
             if run >= 3:                # skip the first, still settling
                 samples.append((a, b))
-        elif samples:
+        elif len(samples) >= 2:
             break
-        else:
-            run = 0
+        else:                           # nothing yet, or too short to count
+            samples, run = [], 0
         time.sleep(poll)
     if len(samples) < 2:
         return None

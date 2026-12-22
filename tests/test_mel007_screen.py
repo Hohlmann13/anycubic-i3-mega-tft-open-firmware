@@ -546,6 +546,14 @@ class TouchTest(unittest.TestCase):
             self.assertTrue(os.path.exists(path))
         self.assertEqual(len([t for t in sim.texts if "CROSS" in t[2]]), 5)
 
+    def test_wait_tap_ignores_a_tap_that_is_too_short(self):
+        for n in range(1, 4):
+            short, off = [(True, 1, 1)] * n, [(False, 0, 0)] * 8
+            sim, dev = device(touch_script=iter(short + off + [(True, 1000, 2000)] * 4 + off))
+            with mock.patch.object(ms, "time", FakeClock()):
+                self.assertEqual(ms.wait_tap(dev), (1000, 2000))
+                self.assertIsNone(ms.wait_tap(dev))         # no touch at all
+
 
 class TextTest(unittest.TestCase):
     """Texts on the display. The firmware cuts off what does not fit, and
