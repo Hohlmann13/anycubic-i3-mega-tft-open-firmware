@@ -783,7 +783,7 @@ def calibrate(dev, path, timeout=30.0, poll=0.02):
     for i, (x, y) in enumerate(CAL_POINTS):
         dev.fill(0, 0, WIDTH, HEIGHT, 0x0000)
         dev.text(60, 140 if y != 160 else 200,
-                 "TIPPE AUF DAS KREUZ (%d/%d)" % (i + 1, len(CAL_POINTS)), 2, 0xFFFF)
+                 "TAP THE CROSS (%d/%d)" % (i + 1, len(CAL_POINTS)), 2, 0xFFFF)
         _cross(dev, x, y, 0xFFE0)
         r = wait_tap(dev, timeout, poll)
         if r is None:
@@ -804,7 +804,7 @@ def cmd_calibrate(args):
         log("display: %s" % name)
         cal, err = calibrate(dev, args.calibration)
         dev.fill(0, 0, WIDTH, HEIGHT, 0x0000)
-        dev.text(20, 10, "FEHLER MAX %.0f PX. MALEN 15 S" % max(err), 2, 0x07E0)
+        dev.text(20, 10, "MAX ERROR %.0f PX. DRAW FOR 15 S" % max(err), 2, 0x07E0)
         f = TouchFilter(cal)
         end = time.monotonic() + 15
         while time.monotonic() < end:

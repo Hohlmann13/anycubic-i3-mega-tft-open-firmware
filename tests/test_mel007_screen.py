@@ -2,6 +2,8 @@
 # simulated display (tools/mel007_sim.py). No hardware, no X server.
 #
 #   python -m unittest discover -s tests -v
+import contextlib
+import io
 import os
 import struct
 import sys
@@ -498,7 +500,63 @@ class TouchTest(unittest.TestCase):
             cal, err = ms.calibrate(dev, path, timeout=5, poll=0)
             self.assertLess(max(err), 1.5)
             self.assertTrue(os.path.exists(path))
-        self.assertEqual(len([t for t in sim.texts if "KREUZ" in t[2]]), 5)
+        self.assertEqual(len([t for t in sim.texts if "CROSS" in t[2]]), 5)
+
+
+class TextTest(unittest.TestCase):
+    """Texts on the display. The firmware cuts off what does not fit, and
+    its font goes from ' ' to 'Z' (small letters become capitals)."""
+
+    def setUp(self):
+        class TickingClock(FakeClock):
+            def time(self):
+                self.now += 0.001           # demo and pattern divide by times
+                return self.now
+
+        self.sim, self.dev = device()
+        self.ends, reply = [], self.sim._reply
+
+        def recorded(cmd, status, payload=b""):
+            if cmd == mh.CMD_TEXT:          # answers with the end of the text
+                self.ends.append(struct.unpack("<H", payload)[0])
+            reply(cmd, status, payload)
+
+        self.sim._reply = recorded
+        clock = TickingClock()
+        for patch in (mock.patch.object(mh, "time", clock),
+                      mock.patch.object(ms, "time", clock),
+                      mock.patch.object(mh, "Mel007", lambda port: self.dev),
+                      mock.patch.object(ms, "log")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def assert_texts(self, *expected):
+        self.assertEqual([t[2] for t in self.sim.texts], list(expected))
+        self.assertLessEqual(max(self.ends), W)
+        for text in expected:
+            self.assertRegex(text.upper(), r"\A[ -Z]+\Z")
+
+    def test_demo(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            mh.demo(self.dev)
+        self.assert_texts("MEL007 HOST TEST", "BLIT 240 X 120: 1 MS (57600 KB/S)",
+                          "FILL 480 X 320: 1 MS", "RLE: 1 MS")
+
+    def test_pattern(self):
+        ms.cmd_pattern(ms.make_parser().parse_args(["pattern"]))
+        self.assert_texts("MEL007 TEST PATTERN")
+
+    def test_calibrate(self):
+        taps = [TouchTest.panel(x, y) for x, y in ms.CAL_POINTS + [(100, 200)]]
+        self.sim.touch_script = iter(
+            [s for a, b in taps for s in [(True, int(a), int(b))] * 8 + [(False, 0, 0)] * 8])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cal.json")
+            ms.cmd_calibrate(ms.make_parser().parse_args(["calibrate", "--calibration", path]))
+            self.assertTrue(ms.Calibration.load(path)[1])
+        self.assert_texts(*["TAP THE CROSS (%d/5)" % i for i in range(1, 6)],
+                          "MAX ERROR 0 PX. DRAW FOR 15 S")
+        self.assertEqual(self.sim.fb[200, 100], 0xF800)     # the finger draws
 
 
 class FlashTest(unittest.TestCase):

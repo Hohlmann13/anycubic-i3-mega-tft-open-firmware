@@ -363,7 +363,7 @@ def demo(d):
     d.fill(0, 0, WIDTH, HEIGHT, 0x0000)
     t_fill = time.time() - t
     d.fill(0, 0, WIDTH, 40, rgb565(0, 0, 160))
-    d.text(10, 8, "HOST-TEST UEBER J1", 3, 0xFFFF, rgb565(0, 0, 160))
+    d.text(10, 8, "MEL007 HOST TEST", 3, 0xFFFF, rgb565(0, 0, 160))
     w, h = 240, 120
     pix = gradient(w, h)
     t = time.time()
