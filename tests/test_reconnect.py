@@ -645,10 +645,11 @@ class ReconnectTest(LineTest):
              "--calibration", os.path.join(self.fbdir, "none.json")] + list(options))
         end = self.clock.now + seconds
         ms.cmd_run(args, should_stop=lambda: self.clock.now >= end)
-        # nothing stays open
+        # nothing stays open or pressed
         self.assertFalse(any(p.is_open for p in self.line.ports))
         self.assertTrue(all(fb.f.closed for fb in self.framebuffers))
         self.assertEqual(self.x.connections, [])
+        self.assertFalse(self.x.pressed)
 
     def assert_shown(self):
         np.testing.assert_array_equal(self.sim.fb, self.picture)
@@ -796,20 +797,49 @@ class ReconnectTest(LineTest):
         self.clock.after(self.REPAIR, lambda: self.start_x(self.page(2)))
         self.assert_recovers("shorter than a header")
 
+    def tap(self, when, seconds=0.2):
+        self.clock.after(when, lambda: setattr(self, "finger", (2000, 2000)))
+        self.clock.after(when + seconds, lambda: setattr(self, "finger", None))
+
+    def assert_clicks(self, n):
+        pos = ms.Calibration().apply(2000, 2000)
+        self.assertEqual(self.x.clicks, [("down",) + pos, ("up",) + pos] * n)
+
     def test_x_server_killed(self):
         """kill -9 leaves the file, only the connection for the clicks is
         lost. The next touch notices that."""
-        def tap(when):
-            self.clock.after(when, lambda: setattr(self, "finger", (2000, 2000)))
-            self.clock.after(when + 0.2, lambda: setattr(self, "finger", None))
-
         self.clock.after(self.BREAK, self.x.stop)
-        tap(self.BREAK + 1)
+        self.tap(self.BREAK + 1)
         self.clock.after(self.REPAIR, self.x.start)
         self.clock.after(self.REPAIR, lambda: self.draw(self.page(2)))
-        tap(self.REPAIR + 3)
+        self.tap(self.REPAIR + 3)
         self.assert_recovers("X server: ", "X server :99: ", within=4)
-        self.assertEqual([click[0] for click in self.x.clicks], ["down", "up"])
+        self.assert_clicks(1)
+
+    def test_unplugged_while_touched(self):
+        """The mouse button must not stay pressed for ever."""
+        self.tap(self.BREAK - 1, seconds=2)
+        self.clock.after(self.BREAK - 0.5, lambda: self.assertTrue(self.x.pressed))
+        self.clock.after(self.BREAK, self.unplug)
+        self.clock.after(self.BREAK + 0.1, lambda: self.assert_clicks(1))
+        self.clock.after(self.REPAIR, self.plug)
+        self.assert_recovers("write failed", "could not open port")
+        self.assert_clicks(1)
+
+    def test_finger_stays_while_the_bridge_starts_over(self):
+        """One touch is one click, also with a break in the middle."""
+        self.tap(self.BREAK - 1, seconds=self.REPAIR)
+        self.clock.after(self.BREAK, self.unplug)
+        self.clock.after(self.REPAIR, self.plug)
+        self.clock.after(self.REPAIR + 3, lambda: self.assert_clicks(1))
+        self.tap(self.REPAIR + 4)
+        self.assert_recovers("write failed", "could not open port", within=5)
+        self.assert_clicks(2)
+
+    def test_stopped_while_touched(self):
+        self.tap(1, seconds=5)
+        self.run_bridge(2)
+        self.assert_clicks(1)
 
     def test_xdotool_instead_of_xlib(self):
         """Said once, not at every attempt."""

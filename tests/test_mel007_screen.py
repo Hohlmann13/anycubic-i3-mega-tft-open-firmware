@@ -345,6 +345,40 @@ class BridgeTest(unittest.TestCase):
         kinds = [e[0] for e in ptr.events]
         self.assertEqual(kinds, ["down", "up"])
         self.assertEqual(ptr.events[0][1:], ms.Calibration().apply(2048, 2048))
+        br.release()
+        self.assertEqual(len(ptr.events), 2)        # nothing left to release
+
+    def test_release_during_a_touch(self):
+        for rotate in ms.ROTATIONS:
+            sim, dev = device(touch_script=lambda: (True, 1500, 1000))
+            ptr = ms.NoPointer()
+            br = ms.Bridge(dev, None, ms.TouchFilter(ms.Calibration()), ptr, rotate=rotate)
+            for _ in range(3):
+                br.poll_touch(force=True)
+            br.release()
+            br.release()
+            self.assertEqual([e[0] for e in ptr.events], ["down", "up"])
+            self.assertEqual(ptr.events[0][1:], ptr.events[1][1:])
+
+    def test_release_after_a_failed_click(self):
+        """After an error nobody knows whether the button is down."""
+        class FailingPointer(ms.NoPointer):
+            def event(self, kind, x, y):
+                super().event(kind, x, y)
+                if kind == self.failing:
+                    raise RuntimeError("X server: gone")
+
+        for failing, expected in (("down", ["down", "up"]), ("up", ["down", "up", "up"])):
+            samples = [(True, 1500, 1000)] * 3 + [(False, 0, 0)] * 3
+            sim, dev = device(touch_script=iter(samples))
+            ptr = FailingPointer()
+            ptr.failing = failing
+            br = ms.Bridge(dev, None, ms.TouchFilter(ms.Calibration()), ptr)
+            with self.assertRaises(RuntimeError):
+                for _ in samples:
+                    br.poll_touch(force=True)
+            br.release()                            # does not raise
+            self.assertEqual([e[0] for e in ptr.events], expected)
 
     def test_default_calibration_matches_measurement(self):
         # raw readings of the real panel at the five calibration points
@@ -409,6 +443,14 @@ class TouchTest(unittest.TestCase):
         self.assertNotEqual(ev[-1][0], "up")       # one miss is not a release
         ev += f.feed(False, 0, 0)
         self.assertEqual(ev[-1][0], "up")
+
+    def test_filter_ignores_a_finger_that_was_there_before(self):
+        on, off = (True, 100, 100), (False, 0, 0)
+        for start in ([on] * 5 + [off, on, off, off], [off, off]):
+            f = ms.TouchFilter(ms.Calibration(), wait_release=True)
+            self.assertEqual([f.feed(*s) for s in start], [[]] * len(start))
+            ev = [e for s in [on, on, off, off] for e in f.feed(*s)]
+            self.assertEqual([e[0] for e in ev], ["down", "up"])
 
     def test_median_drops_spike(self):
         f = ms.TouchFilter(ms.Calibration(), smooth=3)

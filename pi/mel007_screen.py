@@ -340,21 +340,26 @@ class Calibration:
 class TouchFilter:
     """Turns raw TOUCH samples into down / move / up events. A press counts
     after press_samples readings in a row, a release after release_samples;
-    positions are the median of the last few readings."""
+    positions are the median of the last few readings. With wait_release a
+    finger that is on the screen from the start does nothing."""
 
     def __init__(self, calibration, press_samples=2, release_samples=2,
-                 smooth=3, move_px=2):
+                 smooth=3, move_px=2, wait_release=False):
         self.cal = calibration
         self.press_samples, self.release_samples = press_samples, release_samples
         self.move_px = move_px
         self.raw = collections.deque(maxlen=smooth)
         self.hits = self.misses = 0
+        self.waiting = wait_release
         self.down = False
         self.pos = (0, 0)
 
     def feed(self, pressed, a, b):
         events = []
-        if pressed:
+        if self.waiting:
+            self.misses = 0 if pressed else self.misses + 1
+            self.waiting = self.misses < self.release_samples
+        elif pressed:
             self.hits += 1
             self.misses = 0
             self.raw.append((a, b))
@@ -513,6 +518,7 @@ class Bridge:
         self.band = band
         self.touch_interval = touch_interval
         self.shown = None
+        self.held = None                # where the mouse button is down
         self.last_touch = 0.0
         self.bytes_sent = 0
         self.updates = 0
@@ -545,7 +551,22 @@ class Bridge:
         pressed, a, b = self.dev.touch()
         for kind, x, y in self.touch_filter.feed(pressed, a, b):
             if self.pointer is not None:
-                self.pointer.event(kind, *rotate_point(self.rotate, x, y))
+                pos = rotate_point(self.rotate, x, y)
+                self.held = pos         # also if the event fails half-way
+                self.pointer.event(kind, *pos)
+                if kind == "up":
+                    self.held = None
+
+    def release(self):
+        """Lets go of the mouse button if a touch is still going on. The
+        next bridge knows nothing about it, and the button would stay down
+        for ever."""
+        if self.held:
+            pos, self.held = self.held, None
+            try:
+                self.pointer.event("up", *pos)
+            except RuntimeError:        # X is gone, and the button with it
+                pass
 
     def loop(self, should_stop=lambda: False):
         while not should_stop():
@@ -589,13 +610,15 @@ def show_screen(args, cal, connected, should_stop):
     screen until something fails, Xvfb has a new file or should_stop() says
     so. Calls connected() when the display shows the first whole picture."""
     fb_path = os.path.join(args.fbdir, "Xvfb_screen0")
-    dev = fb = pointer = None
+    dev = fb = pointer = bridge = None
     try:
         dev, name = open_display(args.port)
         fb = XwdFramebuffer(fb_path)
         pointer = make_pointer(args.pointer, args.display)
-        bridge = Bridge(dev, fb, TouchFilter(cal), pointer, max_fps=args.fps,
-                        rotate=args.rotate)
+        # wait_release: a finger that stays on the screen while the bridge
+        # starts over must not click a second time
+        bridge = Bridge(dev, fb, TouchFilter(cal, wait_release=True), pointer,
+                        max_fps=args.fps, rotate=args.rotate)
         bridge.update()
         connected()
         log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
@@ -611,6 +634,8 @@ def show_screen(args, cal, connected, should_stop):
         if not should_stop():
             log("Xvfb restarted, reopening")
     finally:
+        if bridge is not None:
+            bridge.release()
         for obj in (pointer, fb, dev):
             if obj is not None:
                 obj.close()
