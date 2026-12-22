@@ -484,8 +484,10 @@ static int blit_pal(uint16_t len, uint32_t pixels, uint8_t *crc)
     int st = ST_OK, b, lo, hi, n_pal;
     uint16_t last = 0;
 
-    if (len < 1 || (n_pal = rx_get()) < 0)
-        return len < 1 ? ST_ARGS : ST_TIMEOUT;
+    if (len < 1)
+        return finish(0, crc, ST_ARGS);
+    if ((n_pal = rx_get()) < 0)
+        return ST_TIMEOUT;
     *crc = crc8(*crc, n_pal);
     len--;
     if (n_pal > 128 || len < 2 * n_pal) {

@@ -697,11 +697,7 @@ def conformance_cases():
 _BLACK = chipsim.picture_crc(testpics.solid(0))
 _CLIP = ("the firmware leaves out letters that do not fit into the line and says how far it "
          "came, the model counts them all")
-_NO_PALETTE = ("a firmware bug: it says status 3 without reading the CRC. If that is A5, it "
-               "takes it for the start of the next frame, and the PING gets lost")
 KNOWN_DIFFERENCES = {
-    "PAL no palette size, CRC A5": (_NO_PALETTE, ["0a 03", "a5 01"], _BLACK),
-    "wrong CRC: PAL no palette size": (_NO_PALETTE, ["0a 03"], _BLACK),
     "RLE too many pixels": ("both say status 0; on the panel the rest starts again at the top "
                             "of the rectangle, the model drops it", ["04 00"], 0x8FB19D6F),
     "TEXT over the right edge": (_CLIP, ["08 00 dc 01"], 0xAB991D84),
