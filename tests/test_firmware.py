@@ -697,9 +697,13 @@ def conformance_cases():
 _BLACK = chipsim.picture_crc(testpics.solid(0))
 _CLIP = ("the firmware leaves out letters that do not fit into the line and says how far it "
          "came, the model counts them all")
+_WRAP = "on the panel the rest starts again at the top of the rectangle, the model drops it"
 KNOWN_DIFFERENCES = {
-    "RLE too many pixels": ("both say status 0; on the panel the rest starts again at the top "
-                            "of the rectangle, the model drops it", ["04 00"], 0x8FB19D6F),
+    "BLIT too many pixels": (_WRAP, ["03 03"], 0xBD34E21E),
+    "RLE too many pixels": (_WRAP, ["04 00"], 0x8FB19D6F),
+    "wrong CRC: RLE too many pixels": (_WRAP, ["04 01"], 0x8FB19D6F),
+    "PAL no such colour": ("the firmware draws a pixel of an old palette before it says status 3",
+                           ["0a 03"], 0x4B0C7AB3),
     "TEXT over the right edge": (_CLIP, ["08 00 dc 01"], 0xAB991D84),
     "TEXT right of the screen": (_CLIP, ["08 00 f4 01"], _BLACK),
     "TEXT at 65535": (_CLIP + " and raises struct.error", ["08 00 ff ff"], _BLACK),
@@ -715,7 +719,7 @@ KNOWN_BAD_WINDOWS = {"TEXT scale 0", "TEXT one line too low"}
 
 class ConformanceTest(FirmwareTest):
     """All other tests talk to tools/mel007_sim.py. It has to behave like the
-    firmware: same status, same payload, same picture."""
+    firmware: same status, same payload, same picture, also after an error."""
     DRAW = (mh.CMD_FILL, mh.CMD_BLIT, mh.CMD_BLIT_RLE, mh.CMD_BLIT_PAL)     # both draw these
 
     def test_same_answers(self):
@@ -754,8 +758,7 @@ class ConformanceTest(FirmwareTest):
         if [one.raw for one in got] != wanted:
             return "firmware %s, model %s" % ([one.raw.hex(" ") for one in got[1:]],
                                               [one.hex(" ") for one in wanted[1:]])
-        if frames[-1][1] in self.DRAW and got[-1].status == 0 \
-                and got[-1].picture_crc != chipsim.picture_crc(model.fb):
+        if frames[-1][1] in self.DRAW and got[-1].picture_crc != chipsim.picture_crc(model.fb):
             return "another picture"
         return None
 
