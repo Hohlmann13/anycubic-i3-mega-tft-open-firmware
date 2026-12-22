@@ -21,6 +21,22 @@ import time
 
 import serial
 
+try:
+    import termios
+except ImportError:             # Windows
+    termios = None
+
+# What the port can raise, mostly because the display is gone. pyserial
+# lets termios.error through (reset_*_buffer(), open()), which is neither a
+# SerialException nor an OSError.
+PORT_ERRORS = (serial.SerialException, OSError)
+if termios:
+    PORT_ERRORS += (termios.error,)
+
+# A display that hangs takes no more data. The longest frame (64 KB) needs
+# about 1.1 s over J1.
+WRITE_TIMEOUT = 5.0
+
 SYNC_HOST, SYNC_DEV = 0xA5, 0x5A
 CMD_PING, CMD_FILL, CMD_BLIT, CMD_BLIT_RLE = 0x01, 0x02, 0x03, 0x04
 CMD_TOUCH, CMD_RAW, CMD_BEEP, CMD_TEXT = 0x05, 0x06, 0x07, 0x08
@@ -31,14 +47,21 @@ STATUS = {0: "ok", 1: "crc", 2: "unknown command", 3: "bad arguments",
           4: "overflow", 5: "timeout", 6: "flash error"}
 WIDTH, HEIGHT = 480, 320
 MAX_PAYLOAD = 0xFFFF
+MAX_ANSWER = 256        # longest payload in an answer: a READ of the bootloader
 APROM_SIZE, FLASH_PAGE, WRITE_CHUNK = 0x8000, 512, 256
 # Answers longer than ~200 bytes arrive garbled through an Arduino Uno used
 # as USB-serial bridge at 1 Mbaud (its receive buffer overruns), so the
 # read-back uses smaller blocks than the bootloader allows (256).
 READ_CHUNK = 128
+# All the bootloader looks at before it starts a firmware: the first two
+# vectors, stack pointer and start address.
+VECTORS = 8
 FLAG_XTAL, FLAG_OVERFLOW, FLAG_BOOTLOADER, FLAG_USB = 1, 2, 4, 8
 FLAG_RESCUE = 0x10      # bootloader held by a finger on the screen at power-on
-FLAG_PAL = 0x20         # firmware knows BLIT_PAL (0.3.3 and later)
+# Flags of the firmware; from the bootloader (FLAG_BOOTLOADER) they mean nothing.
+FLAG_PAL = 0x20         # knows BLIT_PAL (0.3.3 and later)
+FLAG_TONE = 0x40        # BEEP plays in the background and answers at once
+FLAG_HANG = 0x80        # restarted by the watchdog; this PING clears it
 
 
 def _crc_table():
@@ -70,7 +93,8 @@ class Mel007Error(Exception):
 
 class Mel007:
     def __init__(self, port, baud=1000000, timeout=3.0, ser=None):
-        self.pal = False                # BLIT_PAL usable; set by ping_raw()
+        self.flags = 0                  # of the last PING
+        self.pal = self.tone = self.hang = False    # FLAG_PAL, FLAG_TONE, FLAG_HANG
         if ser is not None:             # an open port or a simulator
             self.ser = ser
             return
@@ -78,15 +102,36 @@ class Mel007:
         self.ser.port = port
         self.ser.baudrate = baud
         self.ser.timeout = timeout
+        self.ser.write_timeout = WRITE_TIMEOUT
+        # Linux lets two programs open a port, and they would steal each
+        # other's answers (an update while the bridge runs, for example).
+        self.ser.exclusive = True
         # Keep DTR/RTS low: an Arduino used as USB-serial bridge would
         # otherwise reset and drive the shared TX line.
         self.ser.dtr = False
         self.ser.rts = False
+        self._open()
+
+    def _open(self):
         self.ser.open()
-        self.ser.reset_input_buffer()
+        try:
+            self.ser.reset_input_buffer()
+        except PORT_ERRORS:
+            self.close()
+            raise
 
     def close(self):
-        self.ser.close()
+        """Never raises. What the display did not take is thrown away first:
+        Linux would wait for it, up to 30 s. (Over USB kernels before 6.6
+        cannot throw it away and still wait.)"""
+        try:
+            self.ser.reset_output_buffer()
+        except PORT_ERRORS + (AttributeError,):     # simulators have none
+            pass
+        try:
+            self.ser.close()
+        except PORT_ERRORS:
+            pass
 
     def _read(self, n):
         data = self.ser.read(n)
@@ -99,12 +144,16 @@ class Mel007:
             raise ValueError("payload too long")
         body = bytes([cmd]) + struct.pack("<H", len(payload)) + payload
         self.ser.write(bytes([SYNC_HOST]) + body + bytes([crc8(body)]))
-        while True:
-            b = self._read(1)
-            if b[0] == SYNC_DEV:
-                break
+        # skip what is left of something older, but do not follow a port
+        # that sends garbage without end
+        end = time.monotonic() + (self.ser.timeout or 3.0)
+        while self._read(1)[0] != SYNC_DEV:
+            if time.monotonic() > end:
+                raise Mel007Error("no answer from the display, only garbage")
         hdr = self._read(4)
         rcmd, status, length = hdr[0], hdr[1], hdr[2] | (hdr[3] << 8)
+        if length > MAX_ANSWER:
+            raise Mel007Error("bad length in answer")
         data = self._read(length)
         crc = self._read(1)[0]
         if crc != crc8(hdr + data):
@@ -118,9 +167,15 @@ class Mel007:
     def ping_raw(self):
         """Returns (version text, flags); works with firmware and bootloader."""
         data = self.request(CMD_PING)
-        flags = data[-1]
-        self.pal = bool(flags & FLAG_PAL) and not flags & FLAG_BOOTLOADER
-        return data[:data.index(0)].decode("ascii"), flags
+        name, _, rest = data.partition(b"\0")
+        if not rest:
+            raise Mel007Error("bad answer to PING")
+        self.flags = flags = data[-1]
+        known = 0 if flags & FLAG_BOOTLOADER else flags
+        self.pal = bool(known & FLAG_PAL)
+        self.tone = bool(known & FLAG_TONE)
+        self.hang = bool(known & FLAG_HANG)
+        return name.decode("ascii", "replace"), flags
 
     def ping(self):
         name, flags = self.ping_raw()
@@ -128,47 +183,43 @@ class Mel007:
 
     # ---- firmware update through the LDROM bootloader ----
 
-    def _reopen(self):
-        try:
-            self.ser.close()
-        except (serial.SerialException, OSError):
-            pass
-        self.ser.open()
-        self.ser.reset_input_buffer()
-
     def _set_timeout(self, t):
         """Changing the timeout reconfigures an open port, which fails while
         a USB port is gone; then close it and only store the value, the
         next open applies it."""
         try:
             self.ser.timeout = t
-        except (serial.SerialException, OSError):
-            try:
-                self.ser.close()
-            except (serial.SerialException, OSError):
-                pass
+        except PORT_ERRORS:
+            self.close()
             self.ser.timeout = t
 
+    def _restart(self, cmd, pause):
+        """Sends a command that restarts the display and lets go of the port
+        at once. Over USB the port goes away then and comes back, and as
+        long as somebody holds the old one, Linux gives the new one another
+        number: /dev/ttyACM0 would be gone for good."""
+        self.request(cmd)
+        self.close()
+        time.sleep(pause)
+
     def _wait_for(self, bootloader, timeout=10.0):
-        """After the display restarts, pings until the firmware (or the
-        bootloader) answers. Over USB the serial port goes away for a moment
-        and comes back, so it is reopened after errors."""
-        end = time.time() + timeout
+        """After the display restarts, opens the port again and pings until
+        the firmware (or the bootloader) answers."""
+        end = time.monotonic() + timeout
         saved = self.ser.timeout
         self._set_timeout(0.5)
         try:
-            while time.time() < end:
+            while time.monotonic() < end:
                 try:
+                    if not self.ser.is_open:
+                        self._open()
                     self.ser.reset_input_buffer()
                     name, flags = self.ping_raw()
                     if bool(flags & FLAG_BOOTLOADER) == bootloader:
                         return name
-                except (Mel007Error, serial.SerialException, OSError):
+                except (Mel007Error,) + PORT_ERRORS:
+                    self.close()            # at once, see _restart()
                     time.sleep(0.3)
-                    try:
-                        self._reopen()
-                    except (serial.SerialException, OSError):
-                        pass
         finally:
             self._set_timeout(saved)
         raise Mel007Error("%s does not answer"
@@ -180,60 +231,78 @@ class Mel007:
         300 ms on J1 and stays if a byte arrives. Pings without pause; switch
         the display off and on meanwhile. Only over J1: USB is not up yet
         in those 300 ms."""
-        end = time.time() + timeout
-        saved, self.ser.timeout = self.ser.timeout, 0.05
+        end = time.monotonic() + timeout
+        saved = self.ser.timeout
+        self._set_timeout(0.05)
         try:
-            while time.time() < end:
+            while time.monotonic() < end:
                 self.ser.reset_input_buffer()
                 try:
                     name, flags = self.ping_raw()
                 except Mel007Error:
                     continue
                 if flags & FLAG_BOOTLOADER:
+                    # It was busy while it started. Now it answers all the
+                    # pings that had to wait and takes what comes next for
+                    # the rest of one that was cut off, until it hears
+                    # nothing for 100 ms.
+                    time.sleep(0.5)
+                    self.ser.reset_input_buffer()
                     return name
         finally:
-            self.ser.timeout = saved
+            self._set_timeout(saved)
         raise Mel007Error("no bootloader within %.0f s" % timeout)
 
     def run_firmware(self):
         """In the bootloader: start the firmware and wait until it answers.
         Raises Mel007Error if the APROM holds no valid firmware."""
-        self.request(CMD_RUN)
-        time.sleep(0.5)
+        self._restart(CMD_RUN, 0.5)
         return self._wait_for(False)
 
     def enter_bootloader(self):
         name, flags = self.ping_raw()
         if flags & FLAG_BOOTLOADER:
             return name
-        self.request(CMD_BOOTLOADER)
-        time.sleep(0.3)
+        self._restart(CMD_BOOTLOADER, 0.3)
         return self._wait_for(True)
+
+    def _write_flash(self, addr, data):
+        for i in range(0, len(data), WRITE_CHUNK):
+            self.request(CMD_WRITE, struct.pack("<I", addr + i)
+                         + data[i:i + WRITE_CHUNK])
+
+    def _verify_flash(self, addr, data):
+        for i in range(0, len(data), READ_CHUNK):
+            part = data[i:i + READ_CHUNK]
+            if self.request(CMD_READ, struct.pack("<IH", addr + i, len(part))) != part:
+                raise Mel007Error("verify failed at 0x%05x" % (addr + i))
 
     def flash_firmware(self, image, log=print):
         """Writes a firmware image (bytes, from address 0) into the APROM."""
         if not 8 <= len(image) <= APROM_SIZE:
             raise ValueError("image size %d out of range" % len(image))
         sp, pc = struct.unpack("<II", image[:8])
-        if not (0x20000000 < sp <= 0x20001000 and pc & 1 and pc < len(image)):
+        if not (0x20000000 < sp <= 0x20001000 and pc & 1
+                and VECTORS < pc < len(image)):
             raise ValueError("this does not look like a MEL007 firmware image")
         image = image + b"\xff" * (-len(image) % 4)
         log("bootloader: %s" % self.enter_bootloader())
         erase = -(-len(image) // FLASH_PAGE) * FLASH_PAGE
         self.request(CMD_ERASE, struct.pack("<II", 0, erase))
         log("erased %d bytes" % erase)
-        # the first chunk holds the vectors: write it last, so an aborted
-        # update never looks like a valid firmware
-        offsets = list(range(WRITE_CHUNK, len(image), WRITE_CHUNK)) + [0]
-        for off in offsets:
-            self.request(CMD_WRITE, struct.pack("<I", off)
-                         + image[off:off + WRITE_CHUNK])
+        # The vectors come last, after all the rest was read back: an update
+        # that fails or stops anywhere leaves a display that waits in the
+        # bootloader for the next attempt, never a bad firmware that starts.
+        self._write_flash(VECTORS, image[VECTORS:])
         log("written %d bytes" % len(image))
-        for off in range(0, len(image), READ_CHUNK):
-            n = min(READ_CHUNK, len(image) - off)
-            got = self.request(CMD_READ, struct.pack("<IH", off, n))
-            if got != image[off:off + n]:
-                raise Mel007Error("verify failed at 0x%05x" % off)
+        self._verify_flash(VECTORS, image[VECTORS:])
+        try:
+            self._write_flash(0, image[:VECTORS])
+            self._verify_flash(0, image[:VECTORS])
+        except Mel007Error:
+            # wrong vectors can still look right: remove them again
+            self.request(CMD_ERASE, struct.pack("<II", 0, FLASH_PAGE))
+            raise
         log("verified")
         name = self.run_firmware()
         log("running: %s" % name)
@@ -259,6 +328,8 @@ class Mel007:
 
     def touch(self):
         data = self.request(CMD_TOUCH)
+        if len(data) != 5:
+            raise Mel007Error("bad answer to TOUCH")
         pressed, a, b = struct.unpack("<BHH", data)
         return bool(pressed), a, b
 
@@ -266,11 +337,21 @@ class Mel007:
         self.request(CMD_RAW, bytes([cmd]) + bytes(data))
 
     def beep(self, ms=100, freq=2700):
-        self.request(CMD_BEEP, struct.pack("<2H", ms, freq))
+        """Without FLAG_TONE the answer comes when the tone is over, and
+        tones of that firmware last up to 3.5 times longer than asked."""
+        saved = self.ser.timeout
+        if not self.tone:
+            self._set_timeout((saved or 3.0) + 4 * ms / 1000)
+        try:
+            self.request(CMD_BEEP, struct.pack("<2H", ms, freq))
+        finally:
+            self._set_timeout(saved)
 
     def text(self, x, y, s, scale=2, fg=0xFFFF, bg=0x0000):
         data = self.request(CMD_TEXT, struct.pack("<HHBHH", x, y, scale, fg, bg)
                             + s.encode("ascii"))
+        if len(data) != 2:
+            raise Mel007Error("bad answer to TEXT")
         return struct.unpack("<H", data)[0]
 
 
@@ -288,7 +369,7 @@ def demo(d):
     d.fill(0, 0, WIDTH, HEIGHT, 0x0000)
     t_fill = time.time() - t
     d.fill(0, 0, WIDTH, 40, rgb565(0, 0, 160))
-    d.text(10, 8, "HOST-TEST UEBER J1", 3, 0xFFFF, rgb565(0, 0, 160))
+    d.text(10, 8, "MEL007 HOST TEST", 3, 0xFFFF, rgb565(0, 0, 160))
     w, h = 240, 120
     pix = gradient(w, h)
     t = time.time()
@@ -318,16 +399,19 @@ def main():
         cmd = sys.argv[2]
         if cmd == "ping":
             name, flags = d.ping_raw()
-            print("%s, crystal %s, rx overflow %s, usb host %s%s"
+            print("%s, crystal %s, rx overflow %s, usb host %s%s%s%s"
                   % (name, "ok" if flags & FLAG_XTAL else "MISSING",
                      bool(flags & FLAG_OVERFLOW), bool(flags & FLAG_USB),
                      ", RESCUE MODE (finger at power-on)"
-                     if flags & FLAG_RESCUE else ""))
+                     if flags & FLAG_RESCUE else "",
+                     ", tones in the background" if d.tone else "",
+                     ", RESTARTED BY ITSELF AFTER A HANG (watchdog)"
+                     if d.hang else ""))
         elif cmd == "demo":
             demo(d)
         elif cmd == "touch":
-            end = time.time() + float(sys.argv[3] if len(sys.argv) > 3 else 10)
-            while time.time() < end:
+            end = time.monotonic() + float(sys.argv[3] if len(sys.argv) > 3 else 10)
+            while time.monotonic() < end:
                 pressed, a, b = d.touch()
                 if pressed:
                     print("pressed a=%4d b=%4d" % (a, b))

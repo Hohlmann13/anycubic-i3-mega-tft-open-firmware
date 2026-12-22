@@ -3,10 +3,11 @@
 # (docs/protocol.md): makes the old i3 Mega display the screen of a
 # KlipperScreen that runs on the Pi.
 #
-# KlipperScreen runs in a virtual X server (Xvfb, 480x320) that keeps its
-# framebuffer in a file (Xvfb -fbdir). This service compares that picture
-# with what the display shows, sends only the changed areas (BLIT or
-# BLIT_RLE, whichever is smaller) and turns touches into mouse clicks.
+# KlipperScreen runs in a virtual X server (Xvfb, 480x320 or 320x480) that
+# keeps its framebuffer in a file (Xvfb -fbdir). This service compares that
+# picture with what the display shows, sends only the changed areas
+# (BLIT_PAL or BLIT_RLE, or BLIT where that is not longer) and turns touches
+# into mouse clicks. If anything fails, it starts over until it works again.
 #
 #   python3 mel007_screen.py run --port /dev/mel007
 #   python3 mel007_screen.py calibrate --port /dev/mel007
@@ -17,9 +18,11 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import argparse
 import collections
+import contextlib
 import json
 import mmap
 import os
+import signal
 import struct
 import subprocess
 import sys
@@ -34,11 +37,8 @@ for _d in (HERE, os.path.join(HERE, "..", "tools")):
         break
 import mel007_host as mh  # noqa: E402
 
-try:
-    import serial
-    PORT_ERRORS = (mh.Mel007Error, serial.SerialException, OSError)
-except ImportError:                     # only for offline tests
-    PORT_ERRORS = (mh.Mel007Error, OSError)
+# what a request to the display can raise
+PORT_ERRORS = (mh.Mel007Error,) + mh.PORT_ERRORS
 
 WIDTH, HEIGHT = mh.WIDTH, mh.HEIGHT
 DEFAULT_CALIBRATION = os.path.expanduser("~/.config/mel007/calibration.json")
@@ -73,16 +73,30 @@ class XwdFramebuffer:
 
     def __init__(self, path):
         self.path = path
-        self.f = open(path, "rb")
+        self.f, self.mm = open(path, "rb"), None
         try:
             self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
-        except (ValueError, OSError):
-            self.f.close()
+            self._read_header()
+        except BaseException:
+            self.close()
             raise
+
+    def _layout(self):
+        """What the header says about the picture. The rest of it can change
+        while Xvfb runs (when a program installs its colormap)."""
         h = XWD_HEADER.unpack_from(self.mm, 0)
         header_size, version, fmt, _depth, width, height = h[:6]
         byte_order, bpp, stride = h[7], h[11], h[12]
-        rmask, gmask, bmask, ncolors = h[14], h[15], h[16], h[19]
+        masks, ncolors = h[14:17], h[19]
+        return header_size, version, fmt, width, height, byte_order, bpp, stride, masks, ncolors
+
+    def _read_header(self):
+        path = self.path
+        if len(self.mm) < XWD_HEADER.size:
+            raise ValueError("%s is shorter than a header" % path)
+        self.layout = self._layout()
+        (header_size, version, fmt, width, height, byte_order, bpp, stride,
+         (rmask, gmask, bmask), ncolors) = self.layout
         if version != 7 or fmt != 2:
             raise ValueError("%s is not an XWD ZPixmap file" % path)
         if bpp not in (16, 32):
@@ -99,15 +113,20 @@ class XwdFramebuffer:
         self.inode = os.fstat(self.f.fileno()).st_ino
 
     def close(self):
+        """Never raises."""
         try:
-            self.mm.close()
-        finally:
-            self.f.close()
+            if self.mm is not None:
+                self.mm.close()
+        except BufferError:     # an exception on its way still holds a view
+            pass
+        self.f.close()
 
     def replaced(self):
-        """True if Xvfb was restarted and wrote a new file."""
+        """True if Xvfb was restarted and wrote a new file, or (after a
+        crash) another kind of picture into the old one."""
         try:
-            return os.stat(self.path).st_ino != self.inode
+            return (os.stat(self.path).st_ino != self.inode
+                    or self._layout() != self.layout)
         except OSError:
             return True
 
@@ -316,38 +335,55 @@ class Calibration:
 
     @classmethod
     def load(cls, path):
+        """Returns (calibration, True), or (guess, False) if there is no
+        usable file."""
         try:
             with open(path) as f:
-                return cls(json.load(f)["matrix"]), True
-        except (OSError, ValueError, KeyError):
-            return cls(), False
+                m = np.array(json.load(f)["matrix"], dtype=float)
+            if m.shape != (2, 3) or not np.isfinite(m).all():
+                raise ValueError("the matrix is not 2 x 3 numbers")
+            return cls(m), True
+        except FileNotFoundError:
+            pass
+        except Exception as e:          # it can contain anything
+            log("ignoring calibration file %s: %s: %s" % (path, type(e).__name__, e))
+        return cls(), False
 
     def save(self, path, **extra):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         data = {"matrix": self.m.tolist()}
         data.update(extra)
-        with open(path, "w") as f:
+        # first into another file: an error or a power cut leaves the old one
+        with open(path + ".tmp", "w") as f:
             json.dump(data, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(path + ".tmp", path)
 
 
 class TouchFilter:
     """Turns raw TOUCH samples into down / move / up events. A press counts
     after press_samples readings in a row, a release after release_samples;
-    positions are the median of the last few readings."""
+    positions are the median of the last few readings. With wait_release a
+    finger that is on the screen from the start does nothing."""
 
     def __init__(self, calibration, press_samples=2, release_samples=2,
-                 smooth=3, move_px=2):
+                 smooth=3, move_px=2, wait_release=False):
         self.cal = calibration
         self.press_samples, self.release_samples = press_samples, release_samples
         self.move_px = move_px
         self.raw = collections.deque(maxlen=smooth)
         self.hits = self.misses = 0
+        self.waiting = wait_release
         self.down = False
         self.pos = (0, 0)
 
     def feed(self, pressed, a, b):
         events = []
-        if pressed:
+        if self.waiting:
+            self.misses = 0 if pressed else self.misses + 1
+            self.waiting = self.misses < self.release_samples
+        elif pressed:
             self.hits += 1
             self.misses = 0
             self.raw.append((a, b))
@@ -374,29 +410,60 @@ class TouchFilter:
         return events
 
 
-class XTestPointer:
+@contextlib.contextmanager
+def pointer_errors(what):
+    """Makes every error a RuntimeError, which the bridge answers with a new
+    start. The errors of python-xlib and evdev are plain Exceptions without
+    a common class."""
+    try:
+        yield
+    except Exception as e:
+        raise RuntimeError("%s: %s" % (what, e)) from e
+
+
+class Pointer:
+    """Where the touches go. event() raises RuntimeError if they do not
+    arrive, close() never raises."""
+
+    def close(self):
+        pass
+
+
+class XTestPointer(Pointer):
     """Mouse clicks into the X server through the XTEST extension."""
 
     def __init__(self, display):
+        # outside of pointer_errors(): make_pointer() waits for ImportError
         from Xlib import X
         from Xlib import display as xdisplay
         from Xlib.ext import xtest
         self.X, self.xtest = X, xtest
-        self.d = xdisplay.Display(display)
-        if not self.d.has_extension("XTEST"):
-            raise RuntimeError("X server %s has no XTEST" % display)
+        with pointer_errors("X server %s" % display):
+            self.d = xdisplay.Display(display)
+            if not self.d.has_extension("XTEST"):
+                self.close()
+                raise RuntimeError("no XTEST extension")
 
     def event(self, kind, x, y):
-        self.xtest.fake_input(self.d, self.X.MotionNotify, x=x, y=y)
-        if kind == "down":
-            self.xtest.fake_input(self.d, self.X.ButtonPress, 1)
-        elif kind == "up":
-            self.xtest.fake_input(self.d, self.X.ButtonRelease, 1)
-        self.d.sync()
+        with pointer_errors("X server"):
+            self.xtest.fake_input(self.d, self.X.MotionNotify, x=x, y=y)
+            if kind == "down":
+                self.xtest.fake_input(self.d, self.X.ButtonPress, 1)
+            elif kind == "up":
+                self.xtest.fake_input(self.d, self.X.ButtonRelease, 1)
+            self.d.sync()
+
+    def close(self):
+        try:
+            self.d.close()
+        except Exception:               # most likely the server is gone
+            pass
 
 
-class XdotoolPointer:
+class XdotoolPointer(Pointer):
     """Fallback without python3-xlib: one xdotool call per event."""
+
+    TIMEOUT = 2.0                       # it waits for a hanging X for ever
 
     def __init__(self, display):
         self.env = dict(os.environ, DISPLAY=display)
@@ -407,10 +474,11 @@ class XdotoolPointer:
             cmd += ["mousedown", "1"]
         elif kind == "up":
             cmd += ["mouseup", "1"]
-        subprocess.run(cmd, env=self.env, check=False)
+        with pointer_errors("xdotool"):
+            subprocess.run(cmd, env=self.env, check=True, timeout=self.TIMEOUT)
 
 
-class UinputTouch:
+class UinputTouch(Pointer):
     """A Linux touchscreen device (python3-evdev), for an X server with
     libinput (Xorg) instead of Xvfb. Untested."""
 
@@ -422,18 +490,26 @@ class UinputTouch:
             e.EV_ABS: [(e.ABS_X, AbsInfo(0, 0, WIDTH - 1, 0, 0, 0)),
                        (e.ABS_Y, AbsInfo(0, 0, HEIGHT - 1, 0, 0, 0))],
         }
-        self.ui = UInput(caps, name="MEL007 Touch", input_props=[e.INPUT_PROP_DIRECT])
+        with pointer_errors("uinput"):
+            self.ui = UInput(caps, name="MEL007 Touch", input_props=[e.INPUT_PROP_DIRECT])
 
     def event(self, kind, x, y):
         e = self.e
-        self.ui.write(e.EV_ABS, e.ABS_X, x)
-        self.ui.write(e.EV_ABS, e.ABS_Y, y)
-        if kind in ("down", "up"):
-            self.ui.write(e.EV_KEY, e.BTN_TOUCH, 1 if kind == "down" else 0)
-        self.ui.syn()
+        with pointer_errors("uinput"):
+            self.ui.write(e.EV_ABS, e.ABS_X, x)
+            self.ui.write(e.EV_ABS, e.ABS_Y, y)
+            if kind in ("down", "up"):
+                self.ui.write(e.EV_KEY, e.BTN_TOUCH, 1 if kind == "down" else 0)
+            self.ui.syn()
+
+    def close(self):
+        try:
+            self.ui.close()             # else the device stays until the end
+        except Exception:
+            pass
 
 
-class NoPointer:
+class NoPointer(Pointer):
     def __init__(self, _display=None):
         self.events = []
 
@@ -451,22 +527,28 @@ def make_pointer(kind, display):
     try:
         return XTestPointer(display)
     except ImportError:
-        log("python3-xlib missing, using xdotool")
         return XdotoolPointer(display)
 
 
 # ---- the bridge ----
 
+class Stopped(Exception):
+    """should_stop() said so in the middle of a picture."""
+
+
 class Bridge:
     def __init__(self, dev, source, touch_filter=None, pointer=None,
-                 max_fps=20.0, band=16, touch_interval=0.02, rotate=0):
+                 max_fps=20.0, band=16, touch_interval=0.02, rotate=0,
+                 should_stop=lambda: False):
         self.dev, self.source = dev, source
         self.rotate = rotate
+        self.should_stop = should_stop
         self.touch_filter, self.pointer = touch_filter, pointer
         self.period = 1.0 / max_fps
         self.band = band
         self.touch_interval = touch_interval
         self.shown = None
+        self.held = None                # where the mouse button is down
         self.last_touch = 0.0
         self.bytes_sent = 0
         self.updates = 0
@@ -480,7 +562,7 @@ class Bridge:
             try:
                 for r in rects:
                     self.bytes_sent += send_rect(self.dev, cur, *r,
-                                                 between=self.poll_touch)
+                                                 between=self.between_pieces)
             except BaseException:
                 self.shown = None
                 raise
@@ -488,6 +570,13 @@ class Bridge:
             self.updates += 1
             del shown
         return rects
+
+    def between_pieces(self):
+        """A large picture takes up to 5 s over J1. Touches do not wait for
+        its end, and neither does the end of the service."""
+        if self.should_stop():
+            raise Stopped
+        self.poll_touch()
 
     def poll_touch(self, force=False):
         if self.touch_filter is None:
@@ -499,10 +588,25 @@ class Bridge:
         pressed, a, b = self.dev.touch()
         for kind, x, y in self.touch_filter.feed(pressed, a, b):
             if self.pointer is not None:
-                self.pointer.event(kind, *rotate_point(self.rotate, x, y))
+                pos = rotate_point(self.rotate, x, y)
+                self.held = pos         # also if the event fails half-way
+                self.pointer.event(kind, *pos)
+                if kind == "up":
+                    self.held = None
 
-    def loop(self, should_stop=lambda: False):
-        while not should_stop():
+    def release(self):
+        """Lets go of the mouse button if a touch is still going on. The
+        next bridge knows nothing about it, and the button would stay down
+        for ever."""
+        if self.held:
+            pos, self.held = self.held, None
+            try:
+                self.pointer.event("up", *pos)
+            except RuntimeError:        # X is gone, and the button with it
+                pass
+
+    def loop(self, ended=lambda: False):
+        while not (self.should_stop() or ended()):
             t = time.monotonic()
             self.update()
             self.poll_touch(force=True)
@@ -528,53 +632,91 @@ def open_display(port):
                                      "update (pi/mel007_flash.sh)" % name)
             try:
                 name = dev.run_firmware()
-            except mh.Mel007Error:
-                raise mh.Mel007Error("%s: no valid firmware, flash one with "
-                                     "pi/mel007_flash.sh" % name)
+            except mh.Mel007Error as e:
+                raise mh.Mel007Error("%s: no valid firmware (%s), flash one with "
+                                     "pi/mel007_flash.sh" % (name, e)) from e
             log("display was waiting in the bootloader, started %s" % name)
+        if dev.hang:                    # only the first PING says so
+            log("the display restarted by itself after a hang (watchdog)")
     except BaseException:
         dev.close()
         raise
     return dev, name
 
 
-def cmd_run(args):
+def show_screen(args, cal, connected, should_stop):
+    """Opens the display, the Xvfb file and the pointer and shows the X
+    screen until something fails, Xvfb has a new file or should_stop() says
+    so. Calls connected() when the display shows the first whole picture."""
+    fb_path = os.path.join(args.fbdir, "Xvfb_screen0")
+    dev = fb = pointer = bridge = None
+    try:
+        dev, name = open_display(args.port)
+        fb = XwdFramebuffer(fb_path)
+        pointer = make_pointer(args.pointer, args.display)
+        # wait_release: a finger that stays on the screen while the bridge
+        # starts over must not click a second time
+        bridge = Bridge(dev, fb, TouchFilter(cal, wait_release=True), pointer,
+                        max_fps=args.fps, rotate=args.rotate, should_stop=should_stop)
+        bridge.update()
+        connected()
+        log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
+                                     " (no BLIT_PAL: update to 0.3.3+ for faster pages)"))
+        log("framebuffer: %s, %dx%d, %d bpp, rotation %d" % (
+            fb_path, fb.width, fb.height, fb.bpp, args.rotate))
+        if (fb.width, fb.height) != x_size(args.rotate):
+            log("warning: rotation %d needs an X screen of %dx%d "
+                "(MEL007_SIZE in /etc/default/mel007)" % ((args.rotate,) + x_size(args.rotate)))
+        if args.pointer == "auto" and isinstance(pointer, XdotoolPointer):
+            log("python3-xlib missing, using xdotool")
+        bridge.loop(ended=fb.replaced)
+        if not should_stop():
+            log("Xvfb restarted, reopening")
+    finally:
+        if bridge is not None:
+            bridge.release()
+        for obj in (pointer, fb, dev):
+            if obj is not None:
+                obj.close()
+
+
+def cmd_run(args, should_stop=lambda: False):
+    """Whatever happens to the display, its cable or the X server, this
+    starts over until everything works again. It ends when should_stop()
+    says so, after what is under way: about 1 s for a piece of a picture
+    over J1, 5 s if the display takes no data, 10 s if its firmware does
+    not start."""
     cal, calibrated = Calibration.load(args.calibration)
     if not calibrated:
         log("no calibration in %s, using a guess (run 'calibrate')" % args.calibration)
-    fb_path = os.path.join(args.fbdir, "Xvfb_screen0")
-    last_error = None
-    while True:
-        dev = fb = None
+    known = set()               # errors since the last time it worked
+    while not should_stop():
         try:
-            dev, name = open_display(args.port)
-            log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
-                                         " (no BLIT_PAL: update to 0.3.3+ for faster pages)"))
-            fb = XwdFramebuffer(fb_path)
-            log("framebuffer: %s, %dx%d, %d bpp, rotation %d" % (
-                fb_path, fb.width, fb.height, fb.bpp, args.rotate))
-            if (fb.width, fb.height) != x_size(args.rotate):
-                log("warning: rotation %d needs an X screen of %dx%d "
-                    "(MEL007_SIZE in /etc/default/mel007)" % ((args.rotate,) + x_size(args.rotate)))
-            pointer = make_pointer(args.pointer, args.display)
-            bridge = Bridge(dev, fb, TouchFilter(cal), pointer, max_fps=args.fps,
-                            rotate=args.rotate)
-            last_error = None
-            bridge.loop(should_stop=fb.replaced)
-            log("Xvfb restarted, reopening")
+            show_screen(args, cal, known.clear, should_stop)
+        except Stopped:
+            return
         except PORT_ERRORS + (ValueError, RuntimeError) as e:
             msg = "%s: %s" % (type(e).__name__, e)
-            if msg != last_error:           # do not fill the journal
+            if msg not in known:            # do not fill the journal
                 log(msg + "; retrying every 2 s")
-                last_error = msg
-            time.sleep(2)
-        finally:
-            for obj in (dev, fb):
-                if obj is not None:
-                    try:
-                        obj.close()
-                    except PORT_ERRORS:
-                        pass
+                known.add(msg)
+            # the port is closed by now: a display that was unplugged can
+            # come back under its old name
+            for _ in range(20):
+                if not should_stop():
+                    time.sleep(0.1)
+
+
+def run_service(args):
+    """cmd_run() until "systemctl stop". Without a handler SIGTERM would end
+    the program on the spot: the mouse button could stay pressed, and Linux
+    would wait up to 30 s for data that a hanging display does not take
+    (kernels before 6.6 do so over USB in any case, see Mel007.close()).
+    The handler only leaves a note, because an exception in the middle of an
+    X request makes python-xlib wait for ever at the next one."""
+    stop = []
+    signal.signal(signal.SIGTERM, lambda signum, frame: stop.append(signum))
+    cmd_run(args, should_stop=lambda: bool(stop))
 
 
 class ArraySource:
@@ -636,23 +778,23 @@ def _cross(dev, x, y, color):
 def wait_tap(dev, timeout=30.0, poll=0.02):
     """Waits for a press, returns the median raw reading while pressed,
     then waits for the release."""
-    end = time.time() + timeout
+    end = time.monotonic() + timeout
     samples, run = [], 0
-    while time.time() < end:
+    while time.monotonic() < end:
         pressed, a, b = dev.touch()
         if pressed:
             run += 1
             if run >= 3:                # skip the first, still settling
                 samples.append((a, b))
-        elif samples:
+        elif len(samples) >= 2:
             break
-        else:
-            run = 0
+        else:                           # nothing yet, or too short to count
+            samples, run = [], 0
         time.sleep(poll)
     if len(samples) < 2:
         return None
     misses = 0
-    while misses < 5 and time.time() < end + 5:
+    while misses < 5 and time.monotonic() < end + 5:
         misses = misses + 1 if not dev.touch()[0] else 0
         time.sleep(poll)
     return (float(np.median([s[0] for s in samples])),
@@ -664,7 +806,7 @@ def calibrate(dev, path, timeout=30.0, poll=0.02):
     for i, (x, y) in enumerate(CAL_POINTS):
         dev.fill(0, 0, WIDTH, HEIGHT, 0x0000)
         dev.text(60, 140 if y != 160 else 200,
-                 "TIPPE AUF DAS KREUZ (%d/%d)" % (i + 1, len(CAL_POINTS)), 2, 0xFFFF)
+                 "TAP THE CROSS (%d/%d)" % (i + 1, len(CAL_POINTS)), 2, 0xFFFF)
         _cross(dev, x, y, 0xFFE0)
         r = wait_tap(dev, timeout, poll)
         if r is None:
@@ -685,19 +827,20 @@ def cmd_calibrate(args):
         log("display: %s" % name)
         cal, err = calibrate(dev, args.calibration)
         dev.fill(0, 0, WIDTH, HEIGHT, 0x0000)
-        dev.text(20, 10, "FEHLER MAX %.0f PX. MALEN 15 S" % max(err), 2, 0x07E0)
+        dev.text(20, 10, "MAX ERROR %.0f PX. DRAW FOR 15 S" % max(err), 2, 0x07E0)
         f = TouchFilter(cal)
-        end = time.time() + 15
-        while time.time() < end:
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
             for kind, x, y in f.feed(*dev.touch()):
-                if kind != "up":
-                    dev.fill(max(0, x - 1), max(0, y - 1), 3, 3, 0xF800)
+                if kind != "up":        # the dot has to stay on the screen
+                    dev.fill(min(max(x - 1, 0), WIDTH - 3),
+                             min(max(y - 1, 0), HEIGHT - 3), 3, 3, 0xF800)
             time.sleep(0.02)
     finally:
         dev.close()
 
 
-def main(argv=None):
+def make_parser():
     p = argparse.ArgumentParser(description="MEL007 display as KlipperScreen screen")
     p.add_argument("command", choices=("run", "calibrate", "pattern"))
     p.add_argument("--port", default="/dev/mel007",
@@ -711,8 +854,13 @@ def main(argv=None):
     p.add_argument("--rotate", type=int, choices=ROTATIONS, default=0,
                    help="turn the picture clockwise by this many degrees; 90 "
                         "and 270 need a portrait X screen (320x480)")
-    args = p.parse_args(argv)
-    {"run": cmd_run, "calibrate": cmd_calibrate, "pattern": cmd_pattern}[args.command](args)
+    return p
+
+
+def main(argv=None):
+    args = make_parser().parse_args(argv)
+    {"run": run_service, "calibrate": cmd_calibrate,
+     "pattern": cmd_pattern}[args.command](args)
     return 0
 
 

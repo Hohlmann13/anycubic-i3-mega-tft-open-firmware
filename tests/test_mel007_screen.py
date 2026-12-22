@@ -2,13 +2,17 @@
 # simulated display (tools/mel007_sim.py). No hardware, no X server.
 #
 #   python -m unittest discover -s tests -v
+import contextlib
+import io
 import os
 import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
+import serial
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -29,6 +33,21 @@ def rle_decode(data):
 def device(**kw):
     sim = Mel007Sim(**kw)
     return sim, mh.Mel007(None, ser=sim)
+
+
+class FakeClock:
+    """Takes the place of the time module: waiting costs no real time."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    time = monotonic
+
+    def sleep(self, seconds):
+        self.now += seconds
 
 
 class RleTest(unittest.TestCase):
@@ -147,6 +166,47 @@ class XwdTest(unittest.TestCase):
             f.write(b"\0" * 400)
         with self.assertRaises(ValueError):
             ms.XwdFramebuffer(self.path)
+
+    def test_unfinished_file(self):
+        """Xvfb creates the file first and fills it then."""
+        write_xwd(self.path, np.zeros((H, W), np.uint16), 16, (0xF800, 0x07E0, 0x001F))
+        with open(self.path, "rb") as f:
+            whole = f.read()
+        files = []
+
+        def recording_open(*args):
+            files.append(open(*args))
+            return files[-1]
+
+        for part in (b"", whole[:1], whole[:99], bytes(100), bytes(len(whole)),
+                     whole[:100], whole[:-1]):
+            with open(self.path, "wb") as f:
+                f.write(part)
+            with mock.patch.object(ms, "open", recording_open, create=True):
+                with self.assertRaises(ValueError):
+                    ms.XwdFramebuffer(self.path)
+            self.assertTrue(files[-1].closed)
+
+    def test_changes_in_the_header(self):
+        """A colormap changes visual class and colour count (fields 13 and
+        18), another size the width (field 4)."""
+        write_xwd(self.path, np.zeros((H, W), np.uint16), 16, (0xF800, 0x07E0, 0x001F))
+        fb = ms.XwdFramebuffer(self.path)
+        for field, replaced in ((13, False), (18, False), (4, True)):
+            with open(self.path, "r+b") as f:
+                f.seek(4 * field)
+                f.write(b"\1\2\3\4")
+            self.assertEqual(fb.replaced(), replaced, field)
+        fb.close()
+
+    def test_close_while_a_picture_is_in_use(self):
+        write_xwd(self.path, np.zeros((H, W), np.uint16), 16, (0xF800, 0x07E0, 0x001F))
+        fb = ms.XwdFramebuffer(self.path)
+        view = np.frombuffer(fb.mm, np.uint8)
+        fb.close()
+        self.assertTrue(fb.f.closed)
+        del view
+        fb.close()
 
     def test_fit(self):
         self.assertEqual(ms.fit(np.ones((300, 500), np.uint16)).shape, (H, W))
@@ -299,6 +359,40 @@ class BridgeTest(unittest.TestCase):
         kinds = [e[0] for e in ptr.events]
         self.assertEqual(kinds, ["down", "up"])
         self.assertEqual(ptr.events[0][1:], ms.Calibration().apply(2048, 2048))
+        br.release()
+        self.assertEqual(len(ptr.events), 2)        # nothing left to release
+
+    def test_release_during_a_touch(self):
+        for rotate in ms.ROTATIONS:
+            sim, dev = device(touch_script=lambda: (True, 1500, 1000))
+            ptr = ms.NoPointer()
+            br = ms.Bridge(dev, None, ms.TouchFilter(ms.Calibration()), ptr, rotate=rotate)
+            for _ in range(3):
+                br.poll_touch(force=True)
+            br.release()
+            br.release()
+            self.assertEqual([e[0] for e in ptr.events], ["down", "up"])
+            self.assertEqual(ptr.events[0][1:], ptr.events[1][1:])
+
+    def test_release_after_a_failed_click(self):
+        """After an error nobody knows whether the button is down."""
+        class FailingPointer(ms.NoPointer):
+            def event(self, kind, x, y):
+                super().event(kind, x, y)
+                if kind == self.failing:
+                    raise RuntimeError("X server: gone")
+
+        for failing, expected in (("down", ["down", "up"]), ("up", ["down", "up", "up"])):
+            samples = [(True, 1500, 1000)] * 3 + [(False, 0, 0)] * 3
+            sim, dev = device(touch_script=iter(samples))
+            ptr = FailingPointer()
+            ptr.failing = failing
+            br = ms.Bridge(dev, None, ms.TouchFilter(ms.Calibration()), ptr)
+            with self.assertRaises(RuntimeError):
+                for _ in samples:
+                    br.poll_touch(force=True)
+            br.release()                            # does not raise
+            self.assertEqual([e[0] for e in ptr.events], expected)
 
     def test_default_calibration_matches_measurement(self):
         # raw readings of the real panel at the five calibration points
@@ -364,6 +458,14 @@ class TouchTest(unittest.TestCase):
         ev += f.feed(False, 0, 0)
         self.assertEqual(ev[-1][0], "up")
 
+    def test_filter_ignores_a_finger_that_was_there_before(self):
+        on, off = (True, 100, 100), (False, 0, 0)
+        for start in ([on] * 5 + [off, on, off, off], [off, off]):
+            f = ms.TouchFilter(ms.Calibration(), wait_release=True)
+            self.assertEqual([f.feed(*s) for s in start], [[]] * len(start))
+            ev = [e for s in [on, on, off, off] for e in f.feed(*s)]
+            self.assertEqual([e[0] for e in ev], ["down", "up"])
+
     def test_median_drops_spike(self):
         f = ms.TouchFilter(ms.Calibration(), smooth=3)
         f.feed(True, 2000, 2000)
@@ -395,6 +497,50 @@ class TouchTest(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(cal.apply(100, 100), (11, 12))
 
+    def test_broken_calibration_file(self):
+        guess = ms.Calibration().apply(2000, 2000)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ms, "log") as log:
+            path = os.path.join(d, "cal.json")
+            self.assertFalse(ms.Calibration.load(path)[1])
+            log.assert_not_called()                 # no file is no error
+            for content in (
+                    "", "{", "[]", "{}", "null", "1", '"matrix"', '{"matrix": null}',
+                    '{"matrix": 1}', '{"matrix": "abc"}', '{"matrix": {"a": 1}}',
+                    '{"matrix": []}', '{"matrix": [1, 2, 3]}', '{"matrix": [[1, 2], [3, 4]]}',
+                    '{"matrix": [[1, 0, 0], [0, 1]]}', '{"matrix": [[1, 0, 0], [0, 1, "x"]]}',
+                    '{"matrix": [[1, 0, 0], [0, 1, null]]}', '{"matrix": [[1, 0, 0], [0, 1, NaN]]}',
+                    '{"matrix": [[1, 0, 0], [0, 1, -Infinity]]}',
+                    '{"matrix": [[1, 0, 0], [0, 1, 1%s]]}' % ("0" * 400),
+                    '{"matrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}', "[" * 100000,
+                    "\0" * 100, "\xff\xfe"):
+                with self.subTest(content=content[:60]):
+                    log.reset_mock()
+                    with open(path, "w", encoding="latin-1") as f:
+                        f.write(content)
+                    cal, ok = ms.Calibration.load(path)
+                    self.assertFalse(ok)
+                    self.assertEqual(cal.apply(2000, 2000), guess)
+                    self.assertIn("ignoring", log.call_args.args[0])
+            log.reset_mock()
+            self.assertFalse(ms.Calibration.load(d)[1])     # a folder
+            self.assertIn("ignoring", log.call_args.args[0])
+
+    def test_calibration_is_saved_completely_or_not_at_all(self):
+        def disk_full(data, f, **kw):
+            f.write('{"matrix": [[')
+            raise OSError(28, "No space left on device")
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cal.json")
+            ms.Calibration([[0.1, 0, 1], [0, 0.1, 2]]).save(path)
+            with mock.patch.object(ms.json, "dump", disk_full):
+                with self.assertRaises(OSError):
+                    ms.Calibration().save(path)
+            self.assertEqual(ms.Calibration.load(path)[0].apply(100, 100), (11, 12))
+            ms.Calibration([[0.2, 0, 1], [0, 0.2, 2]]).save(path)
+            self.assertEqual(ms.Calibration.load(path)[0].apply(100, 100), (21, 22))
+            self.assertEqual(os.listdir(d), ["cal.json"])
+
     def test_calibrate_with_sim(self):
         def script():
             for x, y in ms.CAL_POINTS:
@@ -410,7 +556,73 @@ class TouchTest(unittest.TestCase):
             cal, err = ms.calibrate(dev, path, timeout=5, poll=0)
             self.assertLess(max(err), 1.5)
             self.assertTrue(os.path.exists(path))
-        self.assertEqual(len([t for t in sim.texts if "KREUZ" in t[2]]), 5)
+        self.assertEqual(len([t for t in sim.texts if "CROSS" in t[2]]), 5)
+
+    def test_wait_tap_ignores_a_tap_that_is_too_short(self):
+        for n in range(1, 4):
+            short, off = [(True, 1, 1)] * n, [(False, 0, 0)] * 8
+            sim, dev = device(touch_script=iter(short + off + [(True, 1000, 2000)] * 4 + off))
+            with mock.patch.object(ms, "time", FakeClock()):
+                self.assertEqual(ms.wait_tap(dev), (1000, 2000))
+                self.assertIsNone(ms.wait_tap(dev))         # no touch at all
+
+
+class TextTest(unittest.TestCase):
+    """Texts on the display. The firmware cuts off what does not fit, and
+    its font goes from ' ' to 'Z' (small letters become capitals)."""
+
+    def setUp(self):
+        class TickingClock(FakeClock):
+            def time(self):
+                self.now += 0.001           # demo and pattern divide by times
+                return self.now
+
+        self.sim, self.dev = device()
+        self.ends, reply = [], self.sim._reply
+
+        def recorded(cmd, status, payload=b""):
+            if cmd == mh.CMD_TEXT:          # answers with the end of the text
+                self.ends.append(struct.unpack("<H", payload)[0])
+            reply(cmd, status, payload)
+
+        self.sim._reply = recorded
+        clock = TickingClock()
+        for patch in (mock.patch.object(mh, "time", clock),
+                      mock.patch.object(ms, "time", clock),
+                      mock.patch.object(mh, "Mel007", lambda port: self.dev),
+                      mock.patch.object(ms, "log")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def assert_texts(self, *expected):
+        self.assertEqual([t[2] for t in self.sim.texts], list(expected))
+        self.assertLessEqual(max(self.ends), W)
+        for text in expected:
+            self.assertRegex(text.upper(), r"\A[ -Z]+\Z")
+
+    def test_demo(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            mh.demo(self.dev)
+        self.assert_texts("MEL007 HOST TEST", "BLIT 240 X 120: 1 MS (57600 KB/S)",
+                          "FILL 480 X 320: 1 MS", "RLE: 1 MS")
+
+    def test_pattern(self):
+        ms.cmd_pattern(ms.make_parser().parse_args(["pattern"]))
+        self.assert_texts("MEL007 TEST PATTERN")
+
+    def test_calibrate(self):
+        dots = [(100, 200), (0, 0), (W - 1, 0), (0, H - 1), (W - 1, H - 1)]
+        taps = [TouchTest.panel(x, y) for x, y in ms.CAL_POINTS + dots]
+        self.sim.touch_script = iter(
+            [s for a, b in taps for s in [(True, int(a), int(b))] * 8 + [(False, 0, 0)] * 8])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cal.json")
+            ms.cmd_calibrate(ms.make_parser().parse_args(["calibrate", "--calibration", path]))
+            self.assertTrue(ms.Calibration.load(path)[1])
+        self.assert_texts(*["TAP THE CROSS (%d/5)" % i for i in range(1, 6)],
+                          "MAX ERROR 0 PX. DRAW FOR 15 S")
+        for x, y in dots:                   # the finger draws, also at the edge
+            self.assertEqual(self.sim.fb[y, x], 0xF800, (x, y))
 
 
 class FlashTest(unittest.TestCase):
@@ -447,6 +659,156 @@ class FlashTest(unittest.TestCase):
         sim, dev = device()
         sim.write(bytes([0xA5, 0x01, 0, 0, 0x55]))
         self.assertEqual(sim.read(6)[2], 1)
+
+
+class FlippingSim(Mel007Sim):
+    """The flash gets one bit wrong, the first time it is written."""
+
+    def __init__(self, addr, bit, **kw):
+        super().__init__(**kw)
+        self.flip = (addr, bit)
+
+    def _boot(self, cmd, p):
+        super()._boot(cmd, p)
+        if cmd == mh.CMD_WRITE and self.flip:
+            start = struct.unpack_from("<I", p)[0]
+            if start <= self.flip[0] < start + len(p) - 4:
+                self.aprom[self.flip[0]] ^= self.flip[1]
+                self.flip = None
+
+
+class AbortingSim(Mel007Sim):
+    """Everything stops at request number `at`: the request gets lost
+    ("before"), is cut off halfway like when the power fails ("during") or
+    is done and only the answer gets lost ("after")."""
+
+    def __init__(self, at, how, **kw):
+        super().__init__(**kw)
+        self.at, self.how = at, how
+        self.dead = False
+
+    def write(self, data):
+        if not self.dead:
+            if self.at != 0:
+                self.at -= 1
+                return super().write(data)
+            self.dead = True
+            if self.how == "after":
+                super().write(data)
+            elif self.how == "during":
+                self._half(data[1], data[4:-1])
+            self.outbuf.clear()
+        raise serial.SerialException("port gone")
+
+    def _half(self, cmd, p):
+        if cmd == mh.CMD_ERASE:
+            addr, n = struct.unpack("<II", p)
+            half = n // 2 // mh.FLASH_PAGE * mh.FLASH_PAGE
+            if half:
+                self._boot(cmd, struct.pack("<II", addr, half))
+        elif cmd == mh.CMD_WRITE:
+            self._boot(cmd, p[:4 + max(4, (len(p) - 4) // 8 * 4)])
+
+    def power_cycle(self):
+        self.at, self.dead = -1, False
+        self.bootloader = not self._app_valid()
+
+
+class UpdateTest(unittest.TestCase):
+    """The bootloader starts whatever has plausible vectors, so a bad or
+    unfinished update must never leave any."""
+
+    def setUp(self):
+        patch = mock.patch.object(mh, "time", FakeClock())
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def image(size, seed=0):
+        img = bytearray(np.random.default_rng(seed).integers(0, 256, size, dtype=np.uint8))
+        pc = 0xC1 if size > 0xC1 else (size - 2) | 1
+        img[0:8] = struct.pack("<II", 0x20001000, pc)
+        return bytes(img)
+
+    def install(self, sim, img):
+        sim.aprom[:len(img)] = img
+        self.assertTrue(sim._app_valid())
+
+    def test_order(self):
+        sim, dev = device()
+        img, logs = self.image(5000), []
+        dev.flash_firmware(img, log=logs.append)
+        self.assertEqual(logs, ["bootloader: %s" % sim.bl_name, "erased 5120 bytes",
+                                "written 5000 bytes", "verified",
+                                "running: %s" % sim.fw_name])
+
+    def test_flipped_bit_is_found_and_never_valid(self):
+        old, new = self.image(6000, 1), self.image(7388, 2)
+        # in the vectors (start address 0xC1 -> 0x81 still looks right), in
+        # the rest of the first block, in the middle and in the last block
+        for addr, bit in ((4, 0x40), (0, 0x01), (8, 0x01), (255, 0x80), (256, 0x01),
+                          (len(new) // 2, 0x10), (len(new) - 1, 0x01)):
+            with self.subTest(addr=addr):
+                sim = FlippingSim(addr, bit)
+                self.install(sim, old)
+                dev, logs = mh.Mel007(None, ser=sim), []
+                with self.assertRaisesRegex(mh.Mel007Error, "verify failed at"):
+                    dev.flash_firmware(new, log=logs.append)
+                self.assertIsNone(sim.flip)
+                self.assertNotIn("verified", logs)
+                self.assertFalse(sim._app_valid())
+                self.assertTrue(sim.bootloader)
+                self.assertNotIn(mh.CMD_RUN, sim.frames)
+                dev.flash_firmware(new, log=logs.append)        # and once more
+                self.assertEqual(bytes(sim.aprom[:len(new)]), new)
+                self.assertFalse(sim.bootloader)
+
+    def test_aborted_update_is_never_valid_but_incomplete(self):
+        old, new = self.image(3000, 3), self.image(2100, 4)
+        for how in ("before", "during", "after"):
+            left = {"old": 0, "none": 0, "new": 0}
+            for at in range(1000):
+                sim = AbortingSim(at, how)
+                self.install(sim, old)
+                try:
+                    mh.Mel007(None, ser=sim).flash_firmware(new, log=lambda s: None)
+                except (mh.Mel007Error, serial.SerialException):
+                    pass
+                if not sim.dead:            # went through: every request had its turn
+                    break
+                with self.subTest(how=how, request=at):
+                    if sim._app_valid():
+                        found = "old" if sim.aprom[:len(old)] == old else "new"
+                        self.assertEqual(sim.aprom[:len(new)], old[:len(new)]
+                                         if found == "old" else new)
+                    else:
+                        found = "none"
+                    left[found] += 1
+                    sim.power_cycle()
+                    mh.Mel007(None, ser=sim).flash_firmware(new, log=lambda s: None)
+                    self.assertEqual(sim.aprom[:len(new)], new)
+                    self.assertFalse(sim.bootloader)
+            self.assertEqual(sim.aprom[:len(new)], new)
+            self.assertTrue(all(left.values()), left)
+
+    def test_odd_sizes(self):
+        for size in (12, 250, 255, 256, 257, 262, 263, 264, 265, 511, 512, 513, 7389,
+                     mh.APROM_SIZE - 1, mh.APROM_SIZE):
+            with self.subTest(size=size):
+                sim, dev = device()
+                sim.aprom[:] = b"\x00" * len(sim.aprom)
+                img = self.image(size)
+                self.assertEqual(dev.flash_firmware(img, log=lambda s: None), sim.fw_name)
+                end = -(-size // mh.FLASH_PAGE) * mh.FLASH_PAGE
+                self.assertEqual(sim.aprom[:end], img + b"\xff" * (end - size))
+                self.assertFalse(any(sim.aprom[end:]))      # the rest is left alone
+
+    def test_image_the_bootloader_would_not_start(self):
+        for pc in (1, 7, 0xC0, 0x8001):
+            sim, dev = device()
+            with self.assertRaises(ValueError):
+                dev.flash_firmware(struct.pack("<II", 0x20001000, pc) + b"\xff" * 1000)
+            self.assertFalse(sim.bootloader)
 
 
 if __name__ == "__main__":
