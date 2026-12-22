@@ -138,8 +138,8 @@ from the top, since the panel still writes its own rows.
 
 ## Touch calibration
 
-Without a calibration file the bridge uses values measured on one display
-(about 10 px accuracy). A calibration made on a PC
+Without a usable calibration file the bridge uses values measured on one
+display (about 10 px accuracy). A calibration made on a PC
 (`~/.config/mel007/calibration.json`, on Windows under the user profile)
 can be copied to the Pi. To calibrate on the Pi:
 
@@ -181,8 +181,9 @@ is described in [jailbreak.md](jailbreak.md#9-rescue-without-a-debugger).
 * Reads the Xvfb screen straight from its file (`-fbdir`, XWD format, via
   mmap). 16 bit is RGB565 like the panel, so no conversion is needed.
 * Compares it with what the display shows, in 16-row stripes, and merges
-  neighbouring areas. Each area goes out as BLIT or BLIT_RLE, whichever is
-  smaller; frames up to 64 KB.
+  neighbouring areas. Each area goes out as BLIT_PAL (as BLIT_RLE to
+  firmware before 0.3.3), or as plain BLIT where that is not longer; frames
+  up to 64 KB.
 * At most 20 updates per second (`--fps`); touch is also polled between
   the pieces of a large update.
 * Touch: a press counts after 2 readings in a row, a release after 2
@@ -191,8 +192,17 @@ is described in [jailbreak.md](jailbreak.md#9-rescue-without-a-debugger).
 * Clicks go to Xvfb through the XTEST extension (python3-xlib), or through
   `xdotool` without python3-xlib. `--pointer uinput` creates a real Linux
   touch device instead (for Xorg instead of Xvfb, untested).
+* If the display takes no data for 5 s, gives no answer for 3 s or is
+  unplugged, or if Xvfb is gone, the bridge closes everything and tries
+  again every 2 s. It logs each error once, and as soon as everything works
+  it sends the whole picture.
+* A touch that is going on at that moment ends there, so that no button
+  stays pressed. A finger that is still on the screen when the bridge is
+  back counts only after it was lifted.
 
 Offline tests against the simulated display
 ([tools/mel007_sim.py](../tools/mel007_sim.py)):
-`python -m unittest tests.test_mel007_screen -v` (XWD variants, RLE, area
-detection, touch filter, calibration, update through the bootloader).
+`python -m unittest discover -s tests -v`. `test_mel007_screen.py` covers
+XWD variants, encodings, area detection, touch filter, calibration and the
+update through the bootloader; `test_reconnect.py` covers what happens when
+the display hangs, restarts or is unplugged and when the X server goes away.

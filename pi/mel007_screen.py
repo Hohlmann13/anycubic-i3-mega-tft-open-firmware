@@ -3,10 +3,11 @@
 # (docs/protocol.md): makes the old i3 Mega display the screen of a
 # KlipperScreen that runs on the Pi.
 #
-# KlipperScreen runs in a virtual X server (Xvfb, 480x320) that keeps its
-# framebuffer in a file (Xvfb -fbdir). This service compares that picture
-# with what the display shows, sends only the changed areas (BLIT or
-# BLIT_RLE, whichever is smaller) and turns touches into mouse clicks.
+# KlipperScreen runs in a virtual X server (Xvfb, 480x320 or 320x480) that
+# keeps its framebuffer in a file (Xvfb -fbdir). This service compares that
+# picture with what the display shows, sends only the changed areas
+# (BLIT_PAL or BLIT_RLE, or BLIT where that is not longer) and turns touches
+# into mouse clicks. If anything fails, it starts over until it works again.
 #
 #   python3 mel007_screen.py run --port /dev/mel007
 #   python3 mel007_screen.py calibrate --port /dev/mel007
