@@ -81,14 +81,22 @@ class XwdFramebuffer:
             self.close()
             raise
 
+    def _layout(self):
+        """What the header says about the picture. The rest of it can change
+        while Xvfb runs (when a program installs its colormap)."""
+        h = XWD_HEADER.unpack_from(self.mm, 0)
+        header_size, version, fmt, _depth, width, height = h[:6]
+        byte_order, bpp, stride = h[7], h[11], h[12]
+        masks, ncolors = h[14:17], h[19]
+        return header_size, version, fmt, width, height, byte_order, bpp, stride, masks, ncolors
+
     def _read_header(self):
         path = self.path
         if len(self.mm) < XWD_HEADER.size:
             raise ValueError("%s is shorter than a header" % path)
-        h = XWD_HEADER.unpack_from(self.mm, 0)
-        header_size, version, fmt, _depth, width, height = h[:6]
-        byte_order, bpp, stride = h[7], h[11], h[12]
-        rmask, gmask, bmask, ncolors = h[14], h[15], h[16], h[19]
+        self.layout = self._layout()
+        (header_size, version, fmt, width, height, byte_order, bpp, stride,
+         (rmask, gmask, bmask), ncolors) = self.layout
         if version != 7 or fmt != 2:
             raise ValueError("%s is not an XWD ZPixmap file" % path)
         if bpp not in (16, 32):
@@ -114,9 +122,11 @@ class XwdFramebuffer:
         self.f.close()
 
     def replaced(self):
-        """True if Xvfb was restarted and wrote a new file."""
+        """True if Xvfb was restarted and wrote a new file, or (after a
+        crash) another kind of picture into the old one."""
         try:
-            return os.stat(self.path).st_ino != self.inode
+            return (os.stat(self.path).st_ino != self.inode
+                    or self._layout() != self.layout)
         except OSError:
             return True
 

@@ -187,6 +187,18 @@ class XwdTest(unittest.TestCase):
                     ms.XwdFramebuffer(self.path)
             self.assertTrue(files[-1].closed)
 
+    def test_changes_in_the_header(self):
+        """A colormap changes visual class and colour count (fields 13 and
+        18), another size the width (field 4)."""
+        write_xwd(self.path, np.zeros((H, W), np.uint16), 16, (0xF800, 0x07E0, 0x001F))
+        fb = ms.XwdFramebuffer(self.path)
+        for field, replaced in ((13, False), (18, False), (4, True)):
+            with open(self.path, "r+b") as f:
+                f.seek(4 * field)
+                f.write(b"\1\2\3\4")
+            self.assertEqual(fb.replaced(), replaced, field)
+        fb.close()
+
     def test_close_while_a_picture_is_in_use(self):
         write_xwd(self.path, np.zeros((H, W), np.uint16), 16, (0xF800, 0x07E0, 0x001F))
         fb = ms.XwdFramebuffer(self.path)

@@ -934,6 +934,22 @@ class ReconnectTest(LineTest):
         self.assert_shown()
         self.assertEqual(sum("warning: rotation 90" in line for line in self.logs), 1)
 
+    def test_xvfb_starts_over_in_the_same_file(self):
+        """A crash leaves the file. With another size in it the old
+        connection would only show a jumble."""
+        def portrait():
+            picture = np.rot90(self.page(2)).copy()
+            base.write_xwd(self.fb_path + "~", picture, 16, (0xF800, 0x07E0, 0x001F))
+            with open(self.fb_path + "~", "rb") as new, open(self.fb_path, "r+b") as f:
+                f.write(new.read())
+            self.x.stop()
+            self.x.start()
+            self.picture = ms.fit(picture)
+
+        self.clock.after(self.BREAK, portrait)
+        self.clock.after(self.BREAK + 1, self.assert_shown)
+        self.assert_recovers()
+
     def test_xvfb_starts_slowly(self):
         """Its file is there before the contents."""
         def unfinished():
