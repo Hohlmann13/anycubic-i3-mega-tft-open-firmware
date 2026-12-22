@@ -7,7 +7,7 @@
 # as the same user; the options are in usage() below. Running it again, for
 # example after a git pull, renews everything it installs and keeps port,
 # rotation and options, which are in /etc/default/mel007.
-set -e
+set -eo pipefail
 
 usage() {
     cat <<'EOF'
@@ -122,21 +122,37 @@ if [ ! -f "$KS_DIR/screen.py" ] || [ ! -x "$KS_ENV/bin/python" ]; then
     fail "KlipperScreen not found ($KS_DIR, $KS_ENV)." \
         "Install it first (KIAUH: Install -> KlipperScreen), then run this again."
 fi
+case "$(systemctl show -p LoadState --value KlipperScreen.service)" in
+    "" | not-found | masked)
+        fail "There is no KlipperScreen.service that could be started." \
+            "Install KlipperScreen as a service, then run this again."
+        ;;
+esac
+
+sudo true
+LEFT="At most packages were installed, KlipperScreen runs as before. Run this again."
 
 echo "== packages"
-sudo apt-get update
-sudo apt-get install -y "${PACKAGES[@]}"
+MISSING=()
+for p in "${PACKAGES[@]}"; do
+    [ "$(dpkg-query -W -f '${db:Status-Status}' "$p" 2>/dev/null)" = installed ] || MISSING+=("$p")
+done
+if [ ${#MISSING[@]} -gt 0 ]; then
+    # update also fails for one broken source among many: install decides
+    sudo apt-get update || true
+    sudo apt-get install -y "${MISSING[@]}"
+fi
 
+LEFT="Run this again when the cause is fixed, or undo everything with --uninstall."
 echo "== systemd units"
 fill() {    # TEMPLATE TARGET
     sed -e "s|@USER@|$ME|g" -e "s|@SRC@|$SRC|g" \
         -e "s|@KS_DIR@|$KS_DIR|g" -e "s|@KS_ENV@|$KS_ENV|g" \
         "$SRC/systemd/$1" | sudo tee "$2" >/dev/null
+    sudo chmod 644 "$2"     # for everybody to read, whatever the umask is
 }
 fill mel007-xvfb.service "$UNITS/mel007-xvfb.service"
 fill mel007-screen.service "$UNITS/mel007-screen.service"
-sudo mkdir -p "$(dirname "$DROPIN")"
-fill klipperscreen-mel007.conf "$DROPIN"
 if [ ! -f "$DEFAULTS" ]; then
     printf '%s\n' \
         '# MEL007 display: serial port, rotation (degrees clockwise; 90 and 270' \
@@ -146,11 +162,16 @@ if [ ! -f "$DEFAULTS" ]; then
         'MEL007_PORT=/dev/mel007' 'MEL007_ROTATE=0' 'MEL007_SIZE=480x320' 'MEL007_ARGS=' \
         | sudo tee "$DEFAULTS" >/dev/null
 fi
+sudo chmod a+r "$DEFAULTS"
+key() {     # KEY: pattern for its lines; systemd ignores blanks around it
+    printf '^[[:space:]]*%s[[:space:]]*=' "$1"
+}
 set_default() {     # KEY VALUE: replace or append a line
-    if grep -q "^$1=" "$DEFAULTS"; then
-        sudo sed -i "s|^$1=.*|$1=$2|" "$DEFAULTS"
+    if grep -q "$(key "$1")" "$DEFAULTS"; then
+        sudo sed -i "s|$(key "$1").*|$1=$2|" "$DEFAULTS"
     else
-        echo "$1=$2" | sudo tee -a "$DEFAULTS" >/dev/null
+        # the empty line: the last one may lack its line end
+        printf '\n%s\n' "$1=$2" | sudo tee -a "$DEFAULTS" >/dev/null
     fi
 }
 [ -n "$PORT" ] && set_default MEL007_PORT "$PORT"
@@ -158,9 +179,12 @@ if [ -n "$ROTATE" ]; then
     set_default MEL007_ROTATE "$ROTATE"
     set_default MEL007_SIZE "$SIZE"
 fi
-grep -q '^MEL007_ROTATE=' "$DEFAULTS" || set_default MEL007_ROTATE 0
-grep -q '^MEL007_SIZE=' "$DEFAULTS" || set_default MEL007_SIZE 480x320
-PORT="$(sed -n 's/^MEL007_PORT=//p' "$DEFAULTS")"
+grep -q "$(key MEL007_PORT)" "$DEFAULTS" || set_default MEL007_PORT /dev/mel007
+grep -q "$(key MEL007_ROTATE)" "$DEFAULTS" || set_default MEL007_ROTATE 0
+grep -q "$(key MEL007_SIZE)" "$DEFAULTS" || set_default MEL007_SIZE 480x320
+get_default() {     # KEY; the last one counts, as for systemd
+    sed -n "s/$(key "$1")//p" "$DEFAULTS" | tail -n 1 | tr -d "\"'[:space:]"
+}
 
 echo "== udev (USB: /dev/mel007) and serial port access"
 sudo install -m 644 "$SRC/99-mel007.rules" "$RULE"
@@ -172,14 +196,17 @@ if ! id -nG "$ME" | grep -qw dialout; then
 fi
 
 echo "== start"
+# The drop-in comes last: up to here KlipperScreen is as it was.
+sudo mkdir -p -m 755 "$(dirname "$DROPIN")"
+fill klipperscreen-mel007.conf "$DROPIN"
 sudo systemctl daemon-reload
 sudo systemctl enable mel007-xvfb.service mel007-screen.service
-sudo systemctl restart mel007-xvfb.service
-sudo systemctl restart KlipperScreen.service mel007-screen.service
+sudo systemctl restart mel007-xvfb.service KlipperScreen.service mel007-screen.service
 
+PORT="$(get_default MEL007_PORT)"
 cat <<EOF
 
-Done. Port: $PORT, rotation: $(sed -n "s/^MEL007_ROTATE=//p" "$DEFAULTS") (see /etc/default/mel007).
+Done. Port: $PORT, rotation: $(get_default MEL007_ROTATE) (see /etc/default/mel007).
   Logs:         journalctl -u mel007-screen -f
   Calibrate:    sudo systemctl stop mel007-screen
                 python3 $SRC/mel007_screen.py calibrate --port $PORT

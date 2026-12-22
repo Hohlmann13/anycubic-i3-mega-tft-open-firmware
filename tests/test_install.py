@@ -16,6 +16,7 @@ PI = os.path.join(ROOT, "pi")
 # Bash functions win over programs with the same name. Each one writes its
 # call to $CALLS and fails if the call matches the pattern $FAILS.
 STAND_INS = r"""
+umask "${TEST_UMASK-022}"
 call() {
     printf '%s\n' "$AS$*" >>"$CALLS"
     [[ -z $FAILS || "$*" != $FAILS ]]
@@ -31,10 +32,22 @@ rm() { as_root rm "$@"; }
 rmdir() { as_root rmdir "$@"; }
 mkdir() { as_root mkdir "$@"; }
 install() { as_root install "$@"; }
+chmod() { as_root chmod "$@"; }
 sed() { if [ "$1" = -i ]; then as_root sed "$@"; else command sed "$@"; fi; }
 
-systemctl() { call systemctl "$@"; }
+systemctl() {
+    call systemctl "$@" || return 1
+    case "$1" in
+        show) echo "${LOAD_STATE-loaded}" ;;
+    esac
+}
 apt-get() { call apt-get "$@"; }
+dpkg-query() {
+    case " ${INSTALLED-xvfb python3-numpy python3-serial python3-xlib xdotool} " in
+        *" ${*: -1} "*) printf installed ;;
+        *) return 1 ;;
+    esac
+}
 udevadm() { call udevadm "$@"; }
 usermod() { call usermod "$@"; }
 id() {
@@ -122,9 +135,11 @@ class ScriptTest(unittest.TestCase):
         return found
 
     def settings(self):
-        """/etc/default/mel007 the way systemd reads it: the last one counts."""
-        lines = self.read("default/mel007").splitlines()
-        return dict(n.split("=", 1) for n in lines if "=" in n and not n.startswith("#"))
+        """/etc/default/mel007 the way systemd reads it: the last one counts,
+        blanks around names and values do not."""
+        lines = [n.strip() for n in self.read("default/mel007").splitlines()]
+        pairs = [n.split("=", 1) for n in lines if "=" in n and n[0] not in "#;"]
+        return {key.strip(): value.strip() for key, value in pairs}
 
 
 UNITS = "systemd/system/"
@@ -132,6 +147,8 @@ XVFB = UNITS + "mel007-xvfb.service"
 SCREEN = UNITS + "mel007-screen.service"
 DROPIN = UNITS + "KlipperScreen.service.d/mel007.conf"
 RULE = "udev/rules.d/99-mel007.rules"
+RESTART = ("sudo systemctl restart mel007-xvfb.service KlipperScreen.service "
+           "mel007-screen.service")
 
 
 class InstallTest(ScriptTest):
@@ -168,10 +185,11 @@ class InstallTest(ScriptTest):
 
     def test_needs_klipperscreen_and_its_user(self):
         self.assertIn("not as root", self.refuse(TEST_UID="0"))
+        self.assertIn("no KlipperScreen.service", self.refuse(LOAD_STATE="not-found"))
         self.assertIn("KlipperScreen not found", self.refuse(KLIPPERSCREEN_DIR="/nowhere"))
 
     def test_first_run(self):
-        out = self.install()
+        out = self.install(INSTALLED="python3-numpy")
         self.assertIn("Port: /dev/mel007, rotation: 0", out)
         self.assertNotIn("group dialout", out)
         files = self.files()
@@ -187,8 +205,11 @@ class InstallTest(ScriptTest):
             self.assertEqual(files[RULE], f.read())
         self.assertEqual(self.settings(), {"MEL007_PORT": "/dev/mel007", "MEL007_ROTATE": "0",
                                            "MEL007_SIZE": "480x320", "MEL007_ARGS": ""})
-        self.assertIn("sudo systemctl enable mel007-xvfb.service mel007-screen.service",
+        self.assertIn("sudo apt-get install -y xvfb python3-serial python3-xlib xdotool",
                       self.calls)
+        self.assertEqual(self.calls[-3:], [
+            "sudo systemctl daemon-reload",
+            "sudo systemctl enable mel007-xvfb.service mel007-screen.service", RESTART])
 
     def test_running_it_again_keeps_the_settings(self):
         self.install("/dev/serial0", "--rotate", "90")
@@ -201,11 +222,54 @@ class InstallTest(ScriptTest):
         self.assertIn("Port: /dev/serial0, rotation: 90", self.install())
         self.assertEqual(self.files()["default/mel007"], before["default/mel007"])
         self.assertIn("ExecStart=", self.read(SCREEN))
+        self.assertFalse([c for c in self.calls if "apt-get" in c])     # all there: no network
 
         self.install("--rotate", "180")
         self.assertEqual(self.settings(), {"MEL007_PORT": "/dev/serial0", "MEL007_ROTATE": "180",
                                            "MEL007_SIZE": "480x320",
                                            "MEL007_ARGS": '"--fps 15"'})
+
+    def test_settings_of_an_older_version(self):
+        self.write("etc/default/mel007", "MEL007_PORT=/dev/a\nMEL007_PORT=/dev/b\nMEL007_ARGS=")
+        self.assertIn("Port: /dev/b, rotation: 0", self.install())
+        self.assertEqual(self.settings(), {"MEL007_PORT": "/dev/b", "MEL007_ARGS": "",
+                                           "MEL007_ROTATE": "0", "MEL007_SIZE": "480x320"})
+
+    def test_blanks_in_the_settings(self):
+        text = (" MEL007_PORT = /dev/ttyUSB0 \n\tMEL007_ROTATE=90\t\nMEL007_SIZE =320x480\n"
+                "MEL007_ARGS=\n")
+        self.write("etc/default/mel007", text)
+        self.assertIn("Port: /dev/ttyUSB0, rotation: 90 (see", self.install())
+        self.assertEqual(self.read("default/mel007"), text)
+        self.install("/dev/serial0")
+        self.assertEqual(self.settings(), {"MEL007_PORT": "/dev/serial0", "MEL007_ROTATE": "90",
+                                           "MEL007_SIZE": "320x480", "MEL007_ARGS": ""})
+
+    @unittest.skipIf(os.name == "nt", "no file modes")
+    def test_strict_umask(self):
+        def mode(name):
+            return os.stat(os.path.join(self.etc, name)).st_mode & 0o777
+        self.install(TEST_UMASK="077")
+        self.assertEqual({mode(name) for name in self.files()}, {0o644})
+        self.assertEqual(mode(os.path.dirname(DROPIN)), 0o755)
+        os.chmod(os.path.join(self.etc, "default/mel007"), 0o600)   # from an older version
+        self.install(TEST_UMASK="077")
+        self.assertEqual(mode("default/mel007"), 0o644)
+
+    def test_no_network(self):
+        before = self.files()
+        code, _, err = self.script("install_mel007.sh", INSTALLED="", FAILS="apt-get *")
+        self.assertNotEqual(code, 0)
+        self.assertIn("KlipperScreen runs as before", err)
+        self.assertEqual(self.files(), before)
+        self.assertFalse([c for c in self.calls if "systemctl restart" in c])
+
+    def test_stops_half_way(self):
+        code, _, err = self.script("install_mel007.sh", FAILS="udevadm control *")
+        self.assertNotEqual(code, 0)
+        self.assertIn("--uninstall", err)
+        self.assertNotIn(DROPIN, self.files())      # so KlipperScreen is as it was
+        self.assertFalse([c for c in self.calls if "systemctl restart" in c])
 
 
 class UninstallTest(ScriptTest):
