@@ -90,7 +90,8 @@ Uninstall: `./pi/install_mel007.sh --uninstall`. KlipperScreen then runs
 on its own X server again. The settings, the calibration, the packages and
 the group stay; the script prints how to remove them.
 
-Logs: `journalctl -u mel007-screen -f`. If the display is missing, the
+Logs: `journalctl -u mel007-screen -f`, see also
+[Troubleshooting](#troubleshooting). If the display is missing, the
 service waits and retries every 2 s. If the display waits in the
 bootloader, the service starts the firmware; if there is no valid
 firmware, or the display is in rescue mode, it logs that and leaves the
@@ -250,6 +251,26 @@ firmware somewhere else.
 
 To take the entry out, delete the section from `moonraker.conf` and the
 line from `moonraker.asvc`, then restart Moonraker.
+
+## Troubleshooting
+
+First look at the log: `journalctl -u mel007-screen -n 30`. The commands
+below are for the folder of this repository.
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| The last picture stays, touch does nothing | A firmware update was interrupted and the display waits in the bootloader (log: `no valid firmware`), or the service is stopped | `./pi/mel007_flash.sh firmware/build/mel007.bin`, or `sudo systemctl start mel007-screen` |
+| White screen, or an orange bar on black | The display waits in its bootloader: `boot_usb.bin` shows nothing after power-on, `boot.bin` shows the bar. The log says `no valid firmware` or `rescue mode` | The same flash command; for rescue mode see below |
+| Black screen | KlipperScreen switches to black after a while without a touch (one hour, unless you change it), or it does not run | Tap the screen. If it stays black: `systemctl status KlipperScreen` and `~/printer_data/logs/KlipperScreen.log` |
+| Start screen "MEL007 OPEN FIRMWARE" stays | The display is fine but gets nothing: the service does not run, or it uses another port | `systemctl status mel007-screen`, `sudo systemctl start mel007-screen`; set the port with `./pi/install_mel007.sh /dev/...` |
+| Log: `could not open port /dev/mel007` ... `No such file or directory` | The Pi does not see the display, or the udev rule is missing | `lsusb -d 1209:` lists the display. If not: cable, connector J5. If it does: `./pi/install_mel007.sh` |
+| `Permission denied` on `/dev/mel007` | The user is not in the group `dialout`, or was added after this login (`groups` shows what counts) | If the service logs it: `./pi/install_mel007.sh`. If only your own commands say it: reboot |
+| `Could not exclusively lock port` | Two programs want the port: your own command while the service runs, or the service during a calibration | Stop the service before your command, `sudo systemctl stop mel007-screen`, and start it afterwards |
+| Picture but no touch | The calibration is missing or wrong, and the taps land somewhere else | [Calibrate](#touch-calibration). If that says `no touch at point 1`, the touch panel reports nothing: check its cable |
+| Touch mirrored or swapped, also after rotating | The calibration does not fit this display. The rotation is not the cause: it turns picture and touch together | [Calibrate](#touch-calibration), and rotate only with `./pi/install_mel007.sh --rotate` |
+| KlipperScreen is on HDMI again | The drop-in is gone; `systemctl cat KlipperScreen` must show `mel007.conf`. An update of KlipperScreen keeps it, `systemctl revert` does not | `./pi/install_mel007.sh` |
+| Service restarts all the time (`activating (auto-restart)`) | It ends right away: a wrong option in `/etc/default/mel007`, a missing package, or the clone was moved | `journalctl -u mel007-screen -u mel007-xvfb -n 30` has the reason. Correct the file, or run `./pi/install_mel007.sh` again |
+| Log: `rescue mode, waiting for a firmware update` | Something touched the screen at power-on: a finger, or a frame that presses on it | Switch the display off and on without touching it, or write a firmware with `./pi/mel007_flash.sh` |
 
 ## How the bridge works
 
