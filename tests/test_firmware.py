@@ -92,6 +92,10 @@ def fill(x, y, w, h, color):
     return frame(mh.CMD_FILL, struct.pack("<5H", x, y, w, h, color))
 
 
+def beep(ms, hz):
+    return frame(mh.CMD_BEEP, struct.pack("<2H", ms, hz))
+
+
 def text(x, y, scale, string, color=WHITE, background=0):
     return frame(mh.CMD_TEXT,
                  struct.pack("<HHBHH", x, y, scale, color, background) + string)
@@ -333,6 +337,22 @@ class CommandTest(FirmwareTest):
                 self.assertEqual(struct.unpack("<BHH", got.payload),
                                  (1, *finger) if finger else (0, 0, 0))
 
+    def test_touch_settling_time(self):
+        """How accurate the touch is was measured on the display with four
+        pauses of about 0.3 ms. The simulator has ideal layers, so nothing but
+        this test notices when one is missing or gets shorter."""
+        requests = [PING, frame(mh.CMD_TOUCH),
+                    chipsim.Request(frame(mh.CMD_TOUCH), touch=(1000, 2000))]
+        for model, options in ("pc", {}), ("uart", {"crystal": 0}):
+            with self.subTest(model=model, **options):
+                ping, up, down = self.simulate(requests, model, **options).answers
+                # on the UART the longer answer to PING takes 0.01 ms per byte
+                extra = 0.01 * (len(ping.raw) - len(up.raw)) if model == "uart" else 0
+                first = up.ms - ping.ms + extra
+                self.assertTrue(0.25 < first < 0.4, first)
+                # the other three only follow when the screen is pressed
+                self.assertTrue(3 * 0.32 < down.ms - up.ms < 3 * 0.4, down.ms - up.ms)
+
     def test_text(self):
         letter = np.array([[c == "#" for c in row] for row in (
             "####  ",
@@ -413,6 +433,51 @@ class LinkTest(FirmwareTest):
         self.assertEqual(first.raw, answer(mh.CMD_FILL))
         for got in pings:                               # USB makes the computer wait
             self.assertPing(got.raw, 0x29)
+
+
+class ToneTest(FirmwareTest):
+    """What the buzzer plays: the edges on its pin."""
+
+    # the chip at both of its clocks, and with more and less wait states
+    CHIPS = [("pc", "calibrated", {}), ("pc", "no waits", {}),
+             ("uart", "calibrated", {"crystal": 0}), ("uart", "pessimistic", {"crystal": 0})]
+
+    def tone(self, result, got):
+        """(ms, Hz) of the tone that a request started, (0, 0) without one"""
+        edges = result.buzzer_edges
+        # the first edge of all is the firmware switching the buzzer off
+        before = np.count_nonzero(edges < got.start_ms)
+        edges = edges[before:][edges[before:] <= got.start_ms + got.ms]
+        self.assertTrue(result.buzzer_start)
+        self.assertEqual((before % 2, len(edges) % 2), (1, 0), "the buzzer stays on")
+        if not len(edges):
+            return 0, 0
+        up, down = edges[::2], edges[1::2]
+        ms = down[-1] - up[0] + down[-1] - up[-1]       # with the last low half
+        self.assertAlmostEqual((down - up).sum() / ms, 0.5, delta=0.02)
+        return ms, 1000 * len(up) / ms
+
+    def test_tones(self):
+        # the last four are not a whole number of periods
+        tones = [(200, 100), (100, 440), (100, 2700), (100, 5000),
+                 (100, 101), (100, 107), (100, 111), (150, 107)]
+        # bytes that arrive meanwhile interrupt the firmware, but not the tone
+        requests = [beep(*tone) + noise for tone in tones for noise in (b"", bytes(500))]
+        for model, timing, options in self.CHIPS:
+            with self.subTest(model=model, timing=timing, **options):
+                result = self.simulate(requests, model, timing, **options)
+                for n, got in enumerate(result.answers):
+                    ms, hz = tones[n // 2]
+                    sounds = 1000 / hz * round(ms * hz / 1000)
+                    self.assertAlmostEqual(sounds, ms, delta=0.05 * ms)
+                    np.testing.assert_allclose(self.tone(result, got), (sounds, hz), rtol=0.003)
+
+    def test_short_tones(self):
+        """Whole periods, and at least one of them."""
+        tones = [(1, 100), (8, 300), (1, 5000), (0, 440)]
+        result = self.simulate([beep(*tone) for tone in tones])
+        for got, tone in zip(result.answers, [(10, 100), (20 / 3, 300), (1, 5000), (0, 0)]):
+            np.testing.assert_allclose(self.tone(result, got), tone, rtol=0.01)
 
 
 def random_rect(random):
@@ -539,8 +604,8 @@ def conformance_cases():
         "PAL half a rectangle": [frame(pal, box[:7])],
         "TOUCH": [frame(mh.CMD_TOUCH)],
         "RAW": [frame(mh.CMD_RAW, b"\x36\x28")],
-        "BEEP": [frame(mh.CMD_BEEP, struct.pack("<2H", 1, 5000))],
-        "BEEP 0": [frame(mh.CMD_BEEP, struct.pack("<2H", 0, 0))],
+        "BEEP": [beep(1, 5000)],
+        "BEEP 0": [beep(0, 0)],
         "TEXT": [text(10, 50, 2, b"Hello 12")],
         "TEXT longest": [text(0, 50, 1, b"A" * 51)],
         "TEXT too long": [text(0, 50, 1, b"A" * 52)],

@@ -54,18 +54,35 @@ void delay_ms(uint32_t ms)
         ;
 }
 
-static void delay_us(uint32_t us)
-{
-    /* About 6 cycles per turn on the Cortex-M0. */
-    for (volatile uint32_t n = us * (hclk / 6000000u) + 1; n; n--)
-        ;
-}
-
 static void systick_start(void)
 {
     SYST_RVR = hclk / 1000 - 1;
     SYST_CVR = 0;
     SYST_CSR = 7;               /* core clock, interrupt, enable */
+}
+
+/* CPU cycles since *last, which is a value of the SysTick counter and moves
+ * on to the current one. Counted cycles do not depend on the compiler or on
+ * the wait states of the flash, as those of an empty loop do. The counter
+ * starts again every millisecond; if an interrupt takes longer than that,
+ * whole milliseconds are missing here, so a wait gets longer, never shorter.
+ * Needs systick_start(). */
+static uint32_t cycles_since(uint32_t *last)
+{
+    uint32_t now = SYST_CVR, n = *last - now;   /* it counts down to 0 */
+
+    if (now > *last)
+        n += SYST_RVR + 1;
+    *last = now;
+    return n;
+}
+
+static void delay_us(uint32_t us)
+{
+    uint32_t last = SYST_CVR, n = 0;
+
+    while (n < us * (hclk / 1000000u))
+        n += cycles_since(&last);
 }
 
 /* ---- receive ring, filled by UART1 on J1 (PB4 RX, PB5 TX) and USB ----
@@ -230,21 +247,30 @@ static void reply(uint8_t cmd, uint8_t status, const uint8_t *p, uint16_t len)
 
 /* ---- buzzer on PA12 (drives Q1) ---- */
 
-static void beep(uint16_t ms, uint16_t freq)
+/* Plays whole periods, at least one, so that the pin is low again afterwards:
+ * the length is rounded to them. */
+static void beep(uint32_t ms, uint32_t freq)
 {
     if (!freq)
         freq = 2700;
-    uint32_t half = 500000u / freq;
-    uint32_t cycles = (uint32_t)ms * freq / 1000;
-    while (cycles--) {
-        GPIO_PDIO(PORTA, 12) = 1;
-        delay_us(half);
-        GPIO_PDIO(PORTA, 12) = 0;
-        delay_us(half);
+    uint32_t periods = (ms * freq + 500) / 1000;
+    if (ms && !periods)
+        periods = 1;
+    uint32_t half = hclk / 2 / freq, n = 0, last = SYST_CVR;
+
+    for (uint32_t i = 2 * periods; i; i--) {
+        GPIO_PDIO(PORTA, 12) = !(i & 1);
+        while (n < half)
+            n += cycles_since(&last);
+        n -= half;              /* the next half is shorter if this was late */
     }
 }
 
 /* ---- resistive touch: layer A = PA0/PA2, layer B = PA1/PA3 (pull-up) ---- */
+
+/* The accuracy of the touch was measured on the display with a delay of 100
+ * that lasts about 300 us in the simulator. It stays about that long. */
+#define TOUCH_SETTLE_US 330
 
 static void touch_mode(uint32_t pmd, uint32_t analog, int hi, int lo)
 {
@@ -285,17 +311,17 @@ static uint16_t adc_read(int ch)
 static int touch_read(uint16_t *a, uint16_t *b)
 {
     touch_idle();
-    delay_us(100);
+    delay_us(TOUCH_SETTLE_US);
     if (GPIO_PIN(PORTA) & (1u << 1))
         return 0;
     touch_mode(0x11, 1u << 1, 0, 2);
-    delay_us(100);
+    delay_us(TOUCH_SETTLE_US);
     *a = adc_read(1);
     touch_mode(0x44, 1u << 0, 1, 3);
-    delay_us(100);
+    delay_us(TOUCH_SETTLE_US);
     *b = adc_read(0);
     touch_idle();
-    delay_us(100);
+    delay_us(TOUCH_SETTLE_US);
     return !(GPIO_PIN(PORTA) & (1u << 1));
 }
 

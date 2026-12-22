@@ -89,6 +89,10 @@ reference decoder.
   does the calibration (see [hardware.md](hardware.md#touch)).
 * RAW passes commands to the panel unchanged, for example `0x36` (MADCTL)
   for another orientation or `0x21`/`0x20` to invert the colours.
+* BEEP plays the tone and answers when it is over. It plays whole periods,
+  at least one, so a tone can be up to half a period shorter or longer, and a
+  very short one lasts one period. Firmware up to 0.4.0 plays every tone
+  about three times too low and three times too long (simulated).
 * TEXT knows upper case letters, digits and punctuation (5×7 font,
   scale 1 = 6×8 pixels per character); lower case is shown as upper case.
 * BOOTLOADER answers first and then restarts the chip from the LDROM. Over
