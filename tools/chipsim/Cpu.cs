@@ -249,19 +249,32 @@ class Cpu
     public long LongestBlocked;         // most cycles in a row in which an interrupt had to wait
     long blockedFrom;
     public bool CheckInterrupts;        // something changed that could let one in
-    public readonly long[] Profile;     // cycles per halfword of flash, if wanted
+    public readonly long[] Profile;     // cycles per halfword of the firmware, if wanted
+
+    /* A loop that waits for something, see RoundEnds() */
+    const int LongestRound = 2000;      // cycles
+    readonly bool everyRound;
+    public bool Changed;                // something is not as it was when this round began
+    uint loop = NoWord;                 // where the loop begins
+    bool roundKnown;                    // the state at the beginning of this round is known:
+    long roundStart;
+    uint roundStatus;
+    readonly uint[] roundRegisters = new uint[Decoder.RegisterCount];
 
     public Cpu(Chip chip)
     {
         this.chip = chip;
         flashWait = chip.Options.FlashWait;
         jumpWait = chip.Options.JumpWait;
+        everyRound = chip.Options.EveryRound || chip.Options.Profile;
         if (chip.Options.Profile)
             Profile = new long[Chip.FlashSize / 2];
     }
 
+    /* The memory with the program may be another one now, or changed. */
     public void Reset()
     {
+        Array.Clear(code, 0, code.Length);
         exception = 0;
         masked = LockedUp = CheckInterrupts = false;
         SetStack(chip.Vector(0));
@@ -281,6 +294,48 @@ class Cpu
         pc = target & ~1u;
         fetched = NoWord;
         chip.Now += jumpWait;
+    }
+
+    /* After each jump back. A round that changes nothing and ends as it began
+     * would do the same again until the next event, so most of a long wait can
+     * be left out. The result is the same to the cycle. */
+    void RoundEnds()
+    {
+        if (everyRound)
+            return;
+        if (pc != loop && chip.Now - roundStart < LongestRound)
+            return;                     // a jump inside of the round
+        bool steady = pc == loop && !Changed;
+        loop = pc;
+        Changed = false;
+        if (!steady) {
+            roundKnown = false;
+            roundStart = chip.Now;
+            return;
+        }
+        uint status = Flags() | (uint)exception | (masked ? 1u << 6 : 0);
+        bool same = roundKnown && status == roundStatus;
+        for (int i = 0; i < r.Length; i++) {
+            same &= r[i] == roundRegisters[i];
+            roundRegisters[i] = r[i];
+        }
+        if (same) {
+            long skipped = chip.SkipRounds(chip.Now - roundStart);
+            if (blockedFrom >= roundStart)
+                blockedFrom += skipped;
+        }
+        roundKnown = true;
+        roundStatus = status;
+        roundStart = chip.Now;
+    }
+
+    /* The next instruction is an ISB. */
+    public bool BarrierFollows
+    {
+        get {
+            return chip.HasCode(pc + 2) && chip.FlashHalfword(pc) == 0xF3BF
+                   && chip.FlashHalfword(pc + 2) == 0x8F6F;
+        }
     }
 
     void BranchExchange(uint target)
@@ -305,9 +360,9 @@ class Cpu
     {
         if (address - Chip.SramBase < Chip.SramSize)
             throw new ModelError("code in the SRAM is not modelled");
-        if (address >= Chip.FlashSize)
+        if (!chip.HasCode(address))
             throw new HardFault("jump to " + Chip.Hex(address) + ", where no code is");
-        uint next = address + 2 < Chip.FlashSize ? chip.FlashHalfword(address + 2) : 0;
+        uint next = chip.HasCode(address + 2) ? chip.FlashHalfword(address + 2) : 0;
         return code[address >> 1] = Decoder.Decode(address, chip.FlashHalfword(address), next);
     }
 
@@ -619,11 +674,15 @@ class Cpu
             if (Holds(i.D)) {
                 chip.Now += 2;
                 Jump(i.Imm);
+                if (i.Imm <= address)
+                    RoundEnds();
             }
             break;
         case Op.Branch:
             chip.Now += 2;
             Jump(i.Imm);
+            if (i.Imm <= address)
+                RoundEnds();
             break;
         case Op.Call:
             Fetch(address + 2);
@@ -674,7 +733,7 @@ class Cpu
             throw new HardFault("instruction 0x" + i.Imm.ToString("x4")
                                 + " is undefined or not modelled");
         }
-        if (Profile != null)
+        if (Profile != null && !chip.InLdrom)
             Profile[address >> 1] += chip.Now - start;
     }
 

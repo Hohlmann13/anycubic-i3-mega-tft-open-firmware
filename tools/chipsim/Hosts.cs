@@ -1,5 +1,6 @@
 /* The computer at the other end of the cable: sends the requests one after
- * the other and collects what the display answers.
+ * the other and collects what the display answers, or lets a program outside
+ * use its serial port (Live.cs).
  *
  * This file may be distributed under the terms of the GNU GPLv3 license.
  */
@@ -35,8 +36,8 @@ class Process
             return;
         double wait = actions.Current;
         sleeping = double.IsPositiveInfinity(wait);
-        if (!sleeping)
-            chip.Start(timer, due + chip.Cycles(wait));
+        if (!sleeping)                      // a wait takes time, even if the CPU stands still
+            chip.Start(timer, due + Math.Max(chip.Cycles(wait), wait > 0 ? 1 : 0));
     }
 
     /* Only ends an unlimited wait. */
@@ -77,10 +78,11 @@ abstract class Host
 {
     protected readonly Chip Chip;
     protected readonly Options Options;
-    readonly List<Request> requests;
+    readonly List<Request> requests;            // null: a program outside has the port
     Answer answer = new Answer();               // of the current request
     double lastByte;                            // time of the last byte in either direction
 
+    public readonly SerialPort Port;            // only for a program outside
     public readonly List<Answer> Answers = new List<Answer>();
     public readonly PanelTiming StartBus;       // before the first request
     public int Packets, Naks;
@@ -91,6 +93,8 @@ abstract class Host
         Chip = chip;
         Options = chip.Options;
         this.requests = requests;
+        if (requests == null)
+            Port = new SerialPort(chip);
         StartBus = chip.Board.Panel.Timing;
     }
 
@@ -104,8 +108,11 @@ abstract class Host
 
     public virtual void UartReceive(byte value) { }
 
-    /* The display has restarted. Over the UART nobody notices. */
+    /* The display has restarted or lost its power. Over the UART nobody notices. */
     public virtual void Unplugged() { }
+
+    /* A program outside opens or closes the port. */
+    public virtual void PortChanged() { }
 
     /* False from then on until the host has set the display up again, which it
      * does before the next request. */
@@ -123,9 +130,20 @@ abstract class Host
 
     protected void Received(params byte[] data)
     {
-        answer.Data.AddRange(data);
+        if (Port != null)
+            Port.Received(data);
+        else
+            answer.Data.AddRange(data);
         lastByte = Time;
     }
+
+    protected IEnumerable<double> Work()
+    {
+        return Port != null ? ServePort() : Serve();
+    }
+
+    /* Sends what the program outside writes, piece by piece. */
+    protected abstract IEnumerable<double> ServePort();
 
     /* A real host asks until the display answers; this one waits for it. */
     bool MayStart()
@@ -140,7 +158,7 @@ abstract class Host
         while (!MayStart())
             yield return 1000;
         foreach (Request request in requests) {
-            if (!IsConnected)
+            while (!IsConnected)
                 foreach (double wait in Connect())
                     yield return wait;
             Touch touch = Chip.Board.Touch;
@@ -194,11 +212,35 @@ abstract class Host
     }
 }
 
+/* A USB adapter on J1: its port is always there. */
 class UartHost : Host
 {
+    readonly Process session;
+
     public UartHost(Chip chip, List<Request> requests) : base(chip, requests)
     {
-        new Process(chip, Serve());
+        session = new Process(chip, Work());
+        if (Port != null)
+            Port.Exists = true;
+    }
+
+    public override void Wake()
+    {
+        session.Wake();
+    }
+
+    protected override IEnumerable<double> ServePort()
+    {
+        while (true) {
+            while (Port.Unsent == 0)
+                yield return Process.UntilWoken;
+            int flushes = Port.Flushes;
+            byte value = Port.Next(1)[0];
+            yield return UartUnit.MicrosPerByte;
+            Chip.Uart.Receive(value);
+            if (Port.Flushes == flushes)
+                Port.Sent(1);
+        }
     }
 
     protected override IEnumerable<double> Send(byte[] data)
@@ -222,7 +264,9 @@ class UsbHost : Host
 
     readonly UsbUnit device;
     readonly Process session, listener;
+    readonly Queue<IEnumerable<double>> transfers = new Queue<IEnumerable<double>>();
     uint address;
+    int unplugged;                              // how many times so far
     bool configured;                            // the display is set up, the port is there
     bool sendData1, expectData1;                // data toggles of the bulk endpoints
 
@@ -245,8 +289,23 @@ class UsbHost : Host
 
     public override void Unplugged()
     {
+        unplugged++;
         configured = false;
         address = 0;
+        transfers.Clear();
+        if (Port != null)
+            Port.Exists = false;
+    }
+
+    /* As long as the display stays where it is. */
+    IEnumerable<double> WhilePlugged(IEnumerable<double> actions)
+    {
+        int before = unplugged;
+        foreach (double wait in actions) {
+            yield return wait;
+            if (unplugged != before)
+                yield break;
+        }
     }
 
     protected override bool IsConnected
@@ -283,7 +342,7 @@ class UsbHost : Host
     {
         foreach (double wait in Connect())
             yield return wait;
-        foreach (double wait in Serve())
+        foreach (double wait in Work())
             yield return wait;
     }
 
@@ -291,10 +350,52 @@ class UsbHost : Host
     {
         while (!device.Connected)
             yield return Process.UntilWoken;
+        int before = unplugged;
         yield return 100000;                    // a hub waits until the plug sits
-        foreach (double wait in Enumerate())
+        if (unplugged != before)
+            yield break;
+        foreach (double wait in WhilePlugged(Enumerate()))
             yield return wait;
-        configured = true;
+        configured = unplugged == before && handshake != Handshake.None;
+        if (Port != null)
+            Port.Exists = configured;
+    }
+
+    protected override IEnumerable<double> ServePort()
+    {
+        while (true) {
+            if (!configured)
+                foreach (double wait in Connect())
+                    yield return wait;
+            else if (transfers.Count > 0)
+                foreach (double wait in WhilePlugged(transfers.Dequeue()))
+                    yield return wait;
+            else if (Port.Unsent == 0)
+                yield return Process.UntilWoken;
+            else {
+                int flushes = Port.Flushes;
+                byte[] data = Port.Next(Options.Packet);
+                foreach (double wait in WhilePlugged(Send(data))) {
+                    yield return wait;
+                    if (Port.Flushes != flushes)
+                        break;                  // the program does not want it sent any more
+                }
+                if (Port.Flushes == flushes && configured) {
+                    Port.Sent(data.Length);
+                    yield return Options.Gap;
+                }
+            }
+        }
+    }
+
+    /* The driver sets the baud rate and the lines DTR and RTS, which are off. */
+    public override void PortChanged()
+    {
+        if (configured && Port.IsOpen)
+            transfers.Enqueue(Transfer(0x21, 0x20, 0, 0, 7, lineCoding));
+        if (configured)
+            transfers.Enqueue(Transfer(0x21, 0x22, 0, 0, 0, none));
+        Wake();
     }
 
     /* ---- control transfers ---- */
@@ -392,14 +493,20 @@ class UsbHost : Host
 
     Handshake handshake;                        // result of the last transaction
 
-    /* Repeats a transaction as long as the display answers with NAK. */
+    /* Repeats a transaction as long as the display answers with NAK. A display
+     * that hangs never stops doing that: with a program outside the transfer
+     * then fails as on a real computer, otherwise nobody expects it. */
     IEnumerable<double> Try(Func<Handshake> transaction)
     {
         double start = Time;
         yield return Pass(0);
         while ((handshake = transaction()) == Handshake.Nak) {
-            if (Time - start > 500000)
+            if (Port == null && Time - start > 500000)
                 throw new ModelError("USB host: a control transfer gets no further");
+            if (Time - start > 5e6) {
+                handshake = Handshake.None;
+                yield break;
+            }
             yield return RetryPause(0);
             yield return Pass(0);
         }
@@ -478,10 +585,11 @@ class UsbHost : Host
     IEnumerable<double> Listen()
     {
         while (true) {
-            while (!device.HasPacket(BulkIn))
+            while (!device.HasPacket(BulkIn) || Port != null && !Port.IsOpen)
                 yield return Process.UntilWoken;
             yield return Options.Fetch;
-            if (!configured || device.Fetch(address, BulkIn) != Handshake.Ack)
+            if (!configured || Port != null && !Port.IsOpen
+                || device.Fetch(address, BulkIn) != Handshake.Ack)
                 continue;                       // the display took it back or restarts
             CheckToggle(expectData1);
             expectData1 = !expectData1;

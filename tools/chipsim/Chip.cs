@@ -42,20 +42,24 @@ class Timer
     }
 }
 
+/* What can start the chip, with its bit in the register RSTSRC. */
+enum Cause { Power = 1, Watchdog = 1 << 2, Program = 1 << 5 }
+
 /* The chip started again. */
 class Restart
 {
-    public double Time;             // microseconds since power-on
-    public bool ByWatchdog;         // else the firmware asked for it
+    public double Time;             // microseconds since the beginning
+    public Cause Cause;
     public bool ToLdrom;            // what starts: the bootloader or the firmware
     public bool WatchdogOn;         // was it still counting?
 }
 
 class Chip
 {
-    public const uint FlashSize = 0x8000;
+    public const uint FlashSize = 0x8000, LdromSize = 0x1000;
     public const uint SramBase = 0x20000000, SramSize = 0x1000;
     const uint GpioBase = 0x50004000, GpioSize = 0x4000;
+    const uint UsbEvents = 0x40060004;
 
     public readonly Options Options;
     public readonly Cpu Cpu;
@@ -71,33 +75,39 @@ class Chip
     public readonly Board Board;
     public readonly Host Host;
 
+    public bool Powered { get; private set; }
     public string Error;                    // why the run ended early, else null
+    public Cause Cause = Cause.Power;       // of the last start
     public readonly List<Restart> Restarts = new List<Restart>();
     public readonly List<string> Faults = new List<string>();       // see Options.HardFault
     public readonly List<string> IgnoredWrites = new List<string>();
     public readonly List<string> RiskyWrites = new List<string>();
 
-    readonly uint[] flash = new uint[FlashSize / 4];
+    public readonly uint[] Aprom;           // the flash of the firmware ...
+    public readonly uint[] Ldrom;           // ... and of the bootloader, null without one
+    uint[] flash;                           // the one that the program sees at address 0
+    uint flashSize;
     readonly uint[] sram = new uint[SramSize / 4];
     readonly Dictionary<uint, Unit> units = new Dictionary<uint, Unit>();
     readonly List<Timer> timers = new List<Timer>();
     readonly int ramWait, gpioWait, apbWait, dataWait;
     long nextEvent = Timer.Off;
     bool stopped;
+    long haltedUntil;                       // the CPU waits for the flash
     Restart restart;                        // one that comes after this instruction
 
-    public Chip(Options options, byte[] image, List<Request> requests)
+    /* bootloader: empty if there is none. Without requests the display has no
+     * power yet, and a program outside has the serial port (Live.cs). */
+    public Chip(Options options, byte[] image, byte[] bootloader, List<Request> requests)
     {
-        if (image.Length > FlashSize)
-            throw new ArgumentException("the image is larger than the flash");
+        Aprom = Words(image, FlashSize);
+        Ldrom = bootloader.Length > 0 ? Words(bootloader, LdromSize) : null;
         Options = options;
         ramWait = options.RamWait;
         gpioWait = options.GpioWait;
         apbWait = options.ApbWait;
         dataWait = options.DataWait;
-        for (uint i = 0; i < FlashSize; i++)        // erased flash reads 0xFF
-            flash[i / 4] |= (i < image.Length ? image[i] : 0xFFu) << (int)(i % 4 * 8);
-
+        Powered = requests != null;
         Cpu = new Cpu(this);
         Add(Core = new CoreUnit(this));
         Add(Sys = new SystemUnit(this));
@@ -114,8 +124,22 @@ class Chip
         Host = options.Uart ? (Host)new UartHost(this, requests) : new UsbHost(this, requests);
 
         Timer limit = NewTimer(TimeIsUp, false);
-        PowerOn();
-        Start(limit, Cycles(options.LimitMs * 1000));
+        ResetUnits();
+        if (Powered) {
+            FillSram();
+            StartFrom(BootloaderFirst);
+            Start(limit, Cycles(options.LimitMs * 1000));
+        }
+    }
+
+    static uint[] Words(byte[] image, uint size)
+    {
+        if (image.Length > size)
+            throw new ArgumentException("the image is larger than the flash");
+        uint[] words = new uint[size / 4];
+        for (uint i = 0; i < size; i++)             // erased flash reads 0xFF
+            words[i / 4] |= (i < image.Length ? image[i] : 0xFFu) << (int)(i % 4 * 8);
+        return words;
     }
 
     void Add(Unit unit)
@@ -123,58 +147,122 @@ class Chip
         units[unit.Base >> 12] = unit;
     }
 
-    /* ---- reset ---- */
+    /* ---- power and reset ---- */
 
-    void PowerOn()
+    /* Any number that follows from the options and what happened so far. */
+    public uint Noise
     {
-        /* The SRAM comes up with anything but zeros. */
-        uint noise = 2463534242u + (uint)Options.Seed * 7919u;
+        get { return 2463534242u + (uint)(Options.Seed + Restarts.Count) * 7919u; }
+    }
+
+    /* After power-on, and after a reset by the watchdog. Without a bootloader
+     * the firmware starts at power-on, whatever CONFIG0.CBS says. */
+    bool BootloaderFirst
+    {
+        get { return !Options.Cbs && Ldrom != null; }
+    }
+
+    /* The program that runs is the bootloader. */
+    public bool InLdrom
+    {
+        get { return flash == Ldrom; }
+    }
+
+    /* The SRAM comes up with anything but zeros. */
+    void FillSram()
+    {
+        uint noise = Noise;
         for (int i = 0; i < sram.Length; i++) {
             noise ^= noise << 13;
             noise ^= noise >> 17;
             noise ^= noise << 5;
             sram[i] = noise;
         }
-        Reset();
     }
 
-    void Reset()
+    void ResetUnits()
     {
         foreach (Unit unit in units.Values)
             unit.Reset();
+        haltedUntil = Powered ? 0 : Timer.Off;
+        SetClock(SystemUnit.InternalClock);
+    }
+
+    /* One of the two memories appears at address 0, and its program starts. */
+    void StartFrom(bool ldrom)
+    {
+        flash = ldrom ? Ldrom : Aprom;
+        flashSize = ldrom ? LdromSize : FlashSize;
+        Fmc.BootsLdrom = ldrom;
         Cpu.Reset();
     }
 
-    /* A reset by the firmware or by the watchdog, after this instruction. */
+    /* From the next instruction on. Without power everything stands still but
+     * the time, and only the flash keeps its content. */
+    public void SetPower(bool on)
+    {
+        if (on == Powered)
+            return;
+        Powered = on;
+        if (on) {
+            StartAgain(Cause.Power, BootloaderFirst);
+            return;
+        }
+        restart = null;
+        Cause = Cause.Power;
+        ResetUnits();
+        Board.PinsChanged();
+        Board.Panel.PowerOff();
+        Host.Unplugged();
+    }
+
+    /* A reset by the firmware or by the watchdog, after this instruction.
+     * ISPCON.BS decides what starts. It survives a reset by the firmware, any
+     * other one loads it from CONFIG0.CBS again. */
     public void SystemReset(bool byWatchdog)
     {
-        /* ISPCON.BS decides what starts. It survives a reset by the firmware,
-         * any other one loads it from CONFIG0.CBS again. */
-        restart = new Restart {
-            ByWatchdog = byWatchdog,
-            ToLdrom = byWatchdog ? !Options.Cbs : Fmc.BootsLdrom,
-        };
+        if (byWatchdog)
+            StartAgain(Cause.Watchdog, !Options.Cbs);
+        else
+            StartAgain(Cause.Program, Fmc.BootsLdrom);
+    }
+
+    void StartAgain(Cause cause, bool toLdrom)
+    {
+        restart = new Restart { Cause = cause, ToLdrom = toLdrom };
         nextEvent = Now;
     }
 
     /* Everything starts again except the SRAM and what the world outside does.
-     * The run ends where the bootloader would start: it is not modelled. */
+     * Without a bootloader the run ends where it would start. */
     void DoRestart()
     {
-        restart.Time = Micros(Now);
-        restart.WatchdogOn = Watchdog.On;
-        Restarts.Add(restart);
-        if (restart.ToLdrom)
-            Stop();
-        else {
-            if (restart.ByWatchdog)
-                Now += Cycles(Watchdog.ResetMicros);
-            Reset();
-            SetClock(SystemUnit.InternalClock);
-            Board.PinsChanged();
-            Host.Unplugged();
-        }
+        Restart last = restart;
         restart = null;
+        last.Time = Micros(Now);
+        last.WatchdogOn = Watchdog.On;
+        Restarts.Add(last);
+        Cause = last.Cause;
+        if (last.ToLdrom && Ldrom == null) {
+            if (Host.Port != null)
+                throw new ModelError("the bootloader starts, but there is none");
+            Stop();
+            return;
+        }
+        double pause = Cause == Cause.Watchdog ? Watchdog.ResetMicros : 0;
+        if (Cause == Cause.Power)
+            FillSram();
+        ResetUnits();
+        Now += Cycles(pause);
+        Board.PinsChanged();
+        Host.Unplugged();
+        StartFrom(last.ToLdrom);
+    }
+
+    /* The CPU stands still until then, everything else goes on. */
+    public void Halt(long until)
+    {
+        haltedUntil = until;
     }
 
     /* Does the chip accept this write to something write-protected? */
@@ -193,8 +281,11 @@ class Chip
         stopped = true;
     }
 
+    /* Until something calls Stop(), which may be over a second time later. */
     public void Run()
     {
+        stopped = Error != null;
+        Cpu.Changed = true;
         while (!stopped)
             try {
                 RunUntilFault();
@@ -215,7 +306,11 @@ class Chip
         while (!stopped) {
             if (Now >= nextEvent)
                 RunTimers();
-            if (Cpu.LockedUp)
+            if (stopped)
+                break;
+            if (Now < haltedUntil)
+                Now = Math.Max(Now, Math.Min(nextEvent, haltedUntil));
+            else if (Cpu.LockedUp)
                 Cpu.StandStill(nextEvent);
             else
                 Cpu.Step();
@@ -271,6 +366,7 @@ class Chip
 
     void RunTimers()
     {
+        Cpu.Changed = true;
         foreach (Timer timer in timers) {
             long due = timer.Due;
             if (due > Now)
@@ -295,6 +391,25 @@ class Chip
         throw new ModelError("still running after " + Options.LimitMs + " ms of simulated time");
     }
 
+    /* The CPU would do nothing but the same rounds of a loop until the next
+     * event. The last one stays, in which the event comes. */
+    public long SkipRounds(long cycles)
+    {
+        if (nextEvent == Timer.Off || nextEvent <= Now)
+            return 0;
+        long skipped = (nextEvent - 1 - Now) / cycles * cycles;
+        Now += skipped;
+        return skipped;
+    }
+
+    /* Until the next event these registers read the same each time: SysTick
+     * without its flag, the state of UART1, the events of the USB. */
+    static bool StaysTheSame(uint address, uint value)
+    {
+        return address == 0xE000E010 && (value & 1u << 16) == 0
+               || address == 0x40150018 || address == UsbEvents;
+    }
+
     /* ---- memory map ---- */
 
     public uint Read(uint address, int size)
@@ -305,7 +420,7 @@ class Chip
         if (address - SramBase < SramSize) {
             Now += ramWait;
             word = sram[(address - SramBase) >> 2];
-        } else if (address < FlashSize) {
+        } else if (address < flashSize) {
             Now += dataWait;
             word = flash[address >> 2];
         } else
@@ -323,15 +438,18 @@ class Chip
         Sys.OtherWrite(address);
         if (address - SramBase < SramSize) {
             Now += ramWait;
-            uint index = (address - SramBase) >> 2;
+            uint index = (address - SramBase) >> 2, before = sram[index];
             if (size == 4)
                 sram[index] = value;
             else {
                 int shift = (int)(address & 3) * 8;
                 uint mask = (size == 2 ? 0xFFFFu : 0xFFu) << shift;
-                sram[index] = (sram[index] & ~mask) | (value << shift & mask);
+                sram[index] = (before & ~mask) | (value << shift & mask);
             }
+            if (sram[index] != before)
+                Cpu.Changed = true;
         } else if (address - GpioBase < GpioSize && size == 4) {
+            Cpu.Changed = true;
             Now += gpioWait;                /* the pixels: no detour through Find() */
             Gpio.Write(address - GpioBase, value);
         } else
@@ -351,6 +469,11 @@ class Chip
         return flash[address >> 2] >> (int)(address & 2) * 8 & 0xFFFF;
     }
 
+    public bool HasCode(uint address)
+    {
+        return address < flashSize;
+    }
+
     public uint Vector(int number)
     {
         return flash[number];
@@ -359,13 +482,19 @@ class Chip
     uint ReadUnit(uint address, int size)
     {
         Unit unit = Find(address, "read from ");
-        if (size == 1)
+        if (size == 1) {
+            Cpu.Changed = true;
             return unit.ReadByte(address - unit.Base);
+        }
         if (size == 2)
             throw unit.WrongSize(address - unit.Base);
         uint value = unit.Read(address - unit.Base);
-        if (address == Options.TickAfterRead)
+        if (!StaysTheSame(address, value))
+            Cpu.Changed = true;
+        if (address == Options.TickAfterRead) {
+            Cpu.Changed = true;
             Core.ForceTick();
+        }
         return value;
     }
 
@@ -373,6 +502,8 @@ class Chip
     {
         if (address < FlashSize)
             throw new HardFault("write to the flash at " + Hex(address));
+        if (address != UsbEvents || value != 0 || address == Options.TickAfterWrite)
+            Cpu.Changed = true;             // that one clears events: none here
         Unit unit = Find(address, "write to ");
         if (size == 1)
             unit.WriteByte(address - unit.Base, value & 0xFF);
