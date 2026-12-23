@@ -263,10 +263,11 @@ python tools/mel007_host.py COMx beep
 python tools/mel007_host.py COMx flash firmware/build/mel007.bin
 ```
 
-`flash` switches the firmware into the bootloader, erases, writes (the
-block with the vector table last), reads back, and starts the new
-firmware. About 2 s over USB. The serial port disappears and comes back
-in between; the tool reopens it.
+`flash` switches the firmware into the bootloader, erases, writes and reads
+back everything but the first 8 bytes, then writes and reads back these, and
+starts the new firmware. Without them the bootloader starts nothing, so an
+update that fails can simply be repeated. About 2 s over USB. The serial port
+disappears and comes back in between; the tool reopens it.
 
 ## 9. Rescue without a debugger
 
