@@ -135,6 +135,7 @@
 
 /* Cortex-M0 core */
 #define NVIC_ISER       REG32(0xE000E100)
+#define NVIC_ISPR       REG32(0xE000E200)
 #define SYST_CSR        REG32(0xE000E010)
 #define SYST_RVR        REG32(0xE000E014)
 #define SYST_CVR        REG32(0xE000E018)

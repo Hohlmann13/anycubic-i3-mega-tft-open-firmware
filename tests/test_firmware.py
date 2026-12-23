@@ -26,6 +26,7 @@ from mel007_sim import Mel007Sim    # noqa: E402
 
 FIRMWARE = os.path.join(ROOT, "firmware")
 IMAGE = os.environ.get("MEL007_FW") or os.path.join(FIRMWARE, "build", "mel007.bin")
+HANG_IMAGE = os.path.join(os.path.dirname(IMAGE), "mel007_hangtest.bin")
 STACK_RESERVE = 256         # bytes that stay free between .bss and the stack
 WHITE, RED = 0xFFFF, 0xF800
 
@@ -117,6 +118,8 @@ def describe(request):
 
 PING = frame(mh.CMD_PING)
 CLEAR = fill(0, 0, mh.WIDTH, mh.HEIGHT, 0)
+# After a restart USB is there before the start screen; until the start beep is over
+RESTARTED = chipsim.Request(timeout_ms=350)
 
 
 # ---- tests ----
@@ -163,7 +166,10 @@ class FirmwareTest(unittest.TestCase):
         for tone in result.tones[1:]:                   # it starts low for up to 5 ms
             self.assertTrue(any(got.start_ms < tone.start_ms < got.start_ms + got.ms + 5.1
                                 for got in beeps)
-                            or any(reset.ms - 0.1 < tone.start_ms < reset.ms + 600
+                            # the pin is pulled up for a moment, maybe right after a
+                            # tone, and then comes the same beep as after power-on
+                            or any(reset.ms - 5 < tone.start_ms
+                                   < reset.ms + result.tones[0].start_ms + 30
                                    for reset in result.resets), "%s without BEEP" % (tone,))
 
     def assertPing(self, raw, flags):
@@ -640,6 +646,142 @@ class WatchdogTest(FirmwareTest):
             self.assertEqual(result.answers[-1].picture_crc, page[-1][1])
         self.simulate([frame(mh.CMD_BOOTLOADER), chipsim.Request(timeout_ms=5)], slow_clock=0,
                       resets=[("firmware", "LDROM")])
+
+
+class HangTest(FirmwareTest):
+    """A display that hangs comes back by itself. The test image can hang on
+    command, see hang() in main.c."""
+    image = HANG_IMAGE
+    ENDLESS, INTERRUPTS_OFF, HARD_FAULT, IN_USB_INTERRUPT, ONLY_RESET = HANGS = range(1, 6)
+    CLOCK = 40000               # Hz, 4 times too fast: the tests do not take so long
+    INTERRUPT, RESET = ("firmware", "APROM"), ("watchdog", "APROM")     # who helps
+
+    @classmethod
+    def setUpClass(cls):
+        check_image(HANG_IMAGE, "FW_SRC", "flash.ld")
+        cls.picture = chipsim.bridge_frames([ms.test_pattern()])[0]
+
+    @staticmethod
+    def hang(how, model="pc"):
+        """The command, and a pause until the display is back. Over USB the
+        host sees that itself."""
+        return [frame(0x7F, bytes([how])), chipsim.Request(timeout_ms=2500 if model == "uart" else 60000)]
+
+    def check(self, helpers, **options):
+        """helpers: {(how, model): who has to help}. Returns how long the
+        display was away each time."""
+        away = {}
+        jobs = {(how, model): ((HANG_IMAGE, [PING] + self.hang(how, model) + [PING, PING]
+                                + [request for request, _ in self.picture], model),
+                               {"hard_fault": 1, **options}) for how, model in helpers}
+        for (how, model), result in chipsim.run_all(jobs).items():
+            with self.subTest(how, model=model):
+                self.assertSound(result, resets=[helpers[how, model]])
+                before, command, _, first, second, *drawn = result.answers
+                self.assertEqual(command.payload, bytes([0, 1, options.get("nmi") == 2]))
+                usual = 0x21 if model == "uart" else 0x29
+                for got, flags in (before, usual), (first, usual | mh.FLAG_HANG), (second, usual):
+                    self.assertPing(got.raw, flags)
+                self.assertEqual([got.raw for got in drawn],
+                                 [answer(request[1]) for request, _ in self.picture])
+                self.assertEqual(drawn[-1].picture_crc, self.picture[-1][1])
+                self.assertEqual(len(result.faults), 1 if how == self.HARD_FAULT else 0)
+                away[how] = first.start_ms + first.ms - command.start_ms - command.ms
+        return away
+
+    def test_comes_back(self):
+        self.check({(how, model): self.RESET if how == self.ONLY_RESET else self.INTERRUPT
+                    for how in self.HANGS for model in ("pc", "pi", "uart")}, slow_clock=self.CLOCK)
+
+    def test_comes_back_with_an_enable_bit_for_the_nmi(self):
+        """The manual does not have it, but Nuvoton's header does."""
+        self.check({(how, "pc"): self.RESET if how == self.ONLY_RESET else self.INTERRUPT
+                    for how in self.HANGS}, slow_clock=self.CLOCK, nmi=2)
+
+    def test_comes_back_without_nmi(self):
+        """If the chip does not make the interrupt the NMI, the reset helps."""
+        self.check({(how, "pc"): self.INTERRUPT if how == self.ENDLESS else self.RESET
+                    for how in self.HANGS}, slow_clock=self.CLOCK, nmi=0)
+
+    def test_comes_back_while_the_host_goes_on(self):
+        """Interrupts that still work do not feed the watchdog."""
+        pings = [chipsim.Request(PING, timeout_ms=30)] * 100        # the time-out is 1.6 s
+        # each late answer ends one of these, the others last until the start beep is over
+        rest = [chipsim.Request(timeout_ms=5)] * 100
+        jobs = {model: ((HANG_IMAGE, self.hang(self.ENDLESS)[:1] + pings + [PING] + rest, model),
+                        {"slow_clock": self.CLOCK}) for model in ("pc", "uart")}
+        for model, result in chipsim.run_all(jobs).items():
+            with self.subTest(model=model):
+                self.assertSound(result, waits=False, resets=[self.INTERRUPT])
+                self.assertLess(result.resets[0].ms - result.answers[0].start_ms, 1700)
+                answers = [got.raw for got in result.answers[1:] if got.raw]
+                got, size = b"".join(answers), len(answers[-1])
+                flags = [got[end - 2] for end in range(size, len(got) + 1, size)]
+                usual = (0x21 if model == "uart" else 0x29) | mh.FLAG_TONE
+                self.assertGreater(len(flags), 10)
+                self.assertEqual(flags, [usual | mh.FLAG_HANG] + [usual] * (len(flags) - 1))
+
+    def test_comes_back_without_crystal(self):
+        """The watchdog does not need it. (Only J1 works then.)"""
+        requests = [PING] + self.hang(self.INTERRUPTS_OFF, "uart") + [PING, PING]
+        result = self.simulate(requests, "uart", resets=[self.INTERRUPT], crystal=0,
+                               slow_clock=self.CLOCK)
+        for n, flags in (0, 0x20), (3, 0x20 | mh.FLAG_HANG), (4, 0x20):
+            self.assertPing(result.answers[n].raw, flags)
+
+    def test_how_long_it_takes(self):
+        """With the clock that the oscillator should have."""
+        away = self.check({(self.INTERRUPTS_OFF, "pc"): self.INTERRUPT,
+                           (self.ONLY_RESET, "pc"): self.RESET})
+        for how, ms_away in away.items():
+            self.assertTrue(6400 < ms_away < 6554 + 103 + 1000, (how, ms_away))
+
+    def test_bootloader_first(self):
+        """With CONFIG0.CBS = 0 only the interrupt leads back into the firmware;
+        after the reset the bootloader starts, as at power-on."""
+        requests = [PING] + self.hang(self.INTERRUPTS_OFF) + [RESTARTED]
+        options = {"slow_clock": self.CLOCK, "cbs": 0}
+        self.simulate(requests, resets=[self.INTERRUPT], **options)
+        self.simulate(requests, resets=[("watchdog", "LDROM")], nmi=0, **options)
+
+    def test_start_screen_says_it(self):
+        started = chipsim.Request(timeout_ms=500)
+        for requests, resets, colors in (([started], [], {0}),
+                                         (self.hang(self.ENDLESS) + [started], [self.INTERRUPT],
+                                          {0, 0xFFE0})):
+            result = self.simulate(requests, resets=resets, slow_clock=self.CLOCK)
+            self.assertEqual(set(result.picture[250:266].flat), colors)
+
+    def test_hang_during_a_tone(self):
+        """Nobody ends it when the interrupts are off, but the restart does."""
+        for how, helper in (self.INTERRUPTS_OFF, self.INTERRUPT), (self.ONLY_RESET, self.RESET):
+            with self.subTest(how):
+                result = self.simulate([beep(2000, 440)] + self.hang(how) + [RESTARTED],
+                                       resets=[helper], slow_clock=self.CLOCK)
+                tone = max(result.tones, key=lambda tone: tone.ms)
+                self.assertAlmostEqual(tone.hz, 440, delta=2)
+                self.assertLess(tone.start_ms + tone.ms, result.resets[0].ms + 1)
+                self.assertAlmostEqual(result.tones[-1].ms, 60, delta=1.1)
+
+    def test_one_hang_after_the_other(self):
+        """What the first one leaves behind is cleared."""
+        ask = frame(0x7F, b"\0")            # mark of the interrupt, RSTSRC, NMI_SEL
+        bad_ping = frame(mh.CMD_PING, crc_error=1)
+        requests = [ask] + self.hang(self.ONLY_RESET) + [ask] + self.hang(self.ENDLESS) \
+            + [ask, RESTARTED, bad_ping, PING, PING]
+        result = self.simulate(requests, resets=[self.RESET, self.INTERRUPT], slow_clock=self.CLOCK)
+        self.assertEqual([result.answers[n].payload for n in (0, 3, 6)],
+                         [b"\x00\x01\x00", b"\x00\x05\x00", b"\x01\x21\x00"])
+        self.assertEqual(result.sram[0xFFC:], bytes(4))
+        self.assertPing(result.answers[-2].raw, 0xA9)   # one with a wrong CRC does not count
+        self.assertPing(result.answers[-1].raw, 0x29)
+
+    def test_not_in_the_normal_image(self):
+        version = self.simulate([PING]).answers[0].payload[:-2]
+        self.assertTrue(version.endswith(b"-hangtest"), version)
+        with open(IMAGE, "rb") as f:
+            self.assertNotIn(b"hangtest", f.read())
+        # that the normal image does not know the command: test_same_answers
 
 
 class ToneTest(FirmwareTest):

@@ -187,6 +187,23 @@ takes 0.6 s more.
 * The bootloaders run without it.
 * If the oscillator does not start, the firmware works without a watchdog.
 
+For tests there is the image `firmware/build/mel007_hangtest.bin`, which is not
+part of a release. Its version string ends with `-hangtest`, and it has one more
+command, 0x7F with one byte of payload. It answers with three bytes and then
+hangs. They tell how the last restart came about: 1 if it was the watchdog's
+interrupt, else 0; the lowest byte of the register RSTSRC at the start (bit 2 =
+reset by the watchdog); and 1 if the chip has the bit 8 of NMI_SEL, else 0 (its
+manual and Nuvoton's header disagree).
+
+| Payload | How it hangs |
+|---|---|
+| 0 | not at all, only the answer |
+| 1 | endless loop in the main program |
+| 2 | the same with interrupts off |
+| 3 | HardFault |
+| 4 | endless loop inside the USB interrupt |
+| 5 | like 1, but without the watchdog's interrupt, so that only its reset helps |
+
 ## Bootloader (LDROM)
 
 Lives in the 4 KB LDROM and can only rewrite the APROM (the firmware),

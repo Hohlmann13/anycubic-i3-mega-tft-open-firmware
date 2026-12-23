@@ -16,6 +16,11 @@
 #ifndef FW_VERSION
 #define FW_VERSION      "MEL007-FW 0.5.0-dev"
 #endif
+#ifdef HANG_TEST                        /* build/mel007_hangtest.bin */
+#define FW_NAME         FW_VERSION "-hangtest"
+#else
+#define FW_NAME         FW_VERSION
+#endif
 #define UART_BAUD       1000000u
 #define MADCTL_DEFAULT  0x28            /* landscape, BGR */
 #define FRAME_TIMEOUT   100             /* ms between bytes inside a frame */
@@ -27,6 +32,9 @@ enum {
     CMD_PING = 0x01, CMD_FILL = 0x02, CMD_BLIT = 0x03, CMD_BLIT_RLE = 0x04,
     CMD_TOUCH = 0x05, CMD_RAW = 0x06, CMD_BEEP = 0x07, CMD_TEXT = 0x08,
     CMD_BOOTLOADER = 0x09, CMD_BLIT_PAL = 0x0A,
+#ifdef HANG_TEST
+    CMD_HANG = 0x7F,
+#endif
 };
 enum {                                  /* 4 and 5 are reserved, never sent */
     ST_OK = 0, ST_CRC = 1, ST_UNKNOWN = 2, ST_ARGS = 3,
@@ -183,16 +191,53 @@ static void watchdog_stop(void)
     watchdog_on = 0;
 }
 
+#ifdef HANG_TEST
+/* mark found, RSTSRC, and whether NMI_SEL_EN exists */
+static uint8_t last_start[3];
+#endif
+
 /* The interrupt leaves the mark, the reset the bit. */
 static int restarted_after_hang(void)
 {
     int mark = HANG_MARK_ADDR == HANG_MARK;
     uint32_t source = GCR_RSTSRC;
 
+#ifdef HANG_TEST
+    last_start[0] = mark;
+    last_start[1] = source;
+#endif
     HANG_MARK_ADDR = 0;
     GCR_RSTSRC = RSTSRC_WDT;
     return mark || (source & RSTSRC_WDT);
 }
+
+#ifdef HANG_TEST
+/* Ways to hang, for testing the watchdog on the display. The test image is
+ * never part of a release. */
+static volatile uint8_t hang_in_usb;
+
+static void hang(uint8_t how)
+{
+    switch (how) {
+    case 2:                             /* with interrupts off */
+        __asm__ volatile ("cpsid i" ::: "memory");
+        break;
+    case 3:                             /* HardFault: undefined instruction */
+        __asm__ volatile ("udf #0");
+        break;
+    case 4:                             /* inside the USB interrupt */
+        hang_in_usb = 1;
+        NVIC_ISER = 1u << USBD_IRQ;
+        NVIC_ISPR = 1u << USBD_IRQ;
+        break;
+    case 5:                             /* only the reset can help */
+        watchdog_write(WDT_ON & ~WTCR_WTIE);
+        break;
+    }
+    for (;;)                            /* 1: just here */
+        ;
+}
+#endif
 
 /* ---- receive ring, filled by UART1 on J1 (PB4 RX, PB5 TX) and USB ----
  * Both interrupts have the same priority, so they never interleave a
@@ -230,6 +275,10 @@ void UART1_IRQHandler(void)
  * never overflows the ring; the host is held off with NAK instead. */
 void USBD_IRQHandler(void)
 {
+#ifdef HANG_TEST
+    while (hang_in_usb)
+        ;
+#endif
     usb_poll();
 }
 
@@ -552,7 +601,7 @@ static void start_screen(void)
     panel_fill(0, 0, PANEL_W, PANEL_H, C_BLACK);
     panel_fill(0, 0, PANEL_W, 44, C_BLUE);
     panel_text(12, 8, "MEL007 OPEN FIRMWARE", 3, C_WHITE, C_BLUE);
-    panel_text(12, 60, FW_VERSION, 2, C_GREEN, C_BLACK);
+    panel_text(12, 60, FW_NAME, 2, C_GREEN, C_BLACK);
     panel_text(12, 90, xtal_ok ? "CLOCK: XTAL 12 MHZ, PLL 48 MHZ"
                                : "CLOCK: RC 22 MHZ (NO XTAL)",
                2, xtal_ok ? C_WHITE : C_YELLOW, C_BLACK);
@@ -807,7 +856,7 @@ static void handle_frame(void)
 
     switch (cmd) {
     case CMD_PING: {
-        static const char v[] = FW_VERSION;
+        static const char v[] = FW_NAME;
         uint8_t r[sizeof(v) + 1];
         for (unsigned i = 0; i < sizeof(v) - 1; i++)
             r[i] = v[i];
@@ -898,6 +947,18 @@ static void handle_frame(void)
         __asm__ volatile ("cpsid i" ::: "memory");
         reboot_to(1);
         break;
+#ifdef HANG_TEST
+    case CMD_HANG:              /* 1 to 5: see hang(), 0: only the answer */
+        if (len != 1 || p[0] > 5) {
+            reply(cmd, ST_ARGS, 0, 0);
+            break;
+        }
+        last_start[2] = INT_NMI_SEL >> 8;
+        reply(cmd, ST_OK, last_start, sizeof(last_start));
+        if (p[0])
+            hang(p[0]);
+        break;
+#endif
     default:
         reply(cmd, ST_UNKNOWN, 0, 0);
         break;

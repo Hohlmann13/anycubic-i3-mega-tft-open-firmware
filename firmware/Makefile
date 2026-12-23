@@ -23,14 +23,18 @@ CFLAGS := -mcpu=cortex-m0 -mthumb -Os -ffreestanding -nostdlib \
 FW_SRC       := startup.c main.c clock.c panel.c usb_cdc.c
 # comes after -Os and wins: here speed counts, not size
 FW_DEF       := -O2
+# the firmware with command 0x7F, which makes it hang: only for testing the
+# watchdog, never part of a release
+HANG_DEF     := $(FW_DEF) -DHANG_TEST
 BOOT_SRC     := startup.c boot.c clock.c panel.c
 BOOT_USB_SRC := startup.c boot.c clock.c usb_cdc.c
 BOOT_DEF     := -DNO_IRQ_VECTORS
 BOOT_USB_DEF := -DNO_IRQ_VECTORS -DBOOT_USB -DUSB_POLLED
 HEADERS      := $(wildcard *.h)
 
-all: $(B)/mel007.bin $(B)/boot.bin $(B)/boot_usb.bin $(B)/ramtest.elf
-	@for f in mel007:32768 boot:4096 boot_usb:4096; do \
+all: $(B)/mel007.bin $(B)/mel007_hangtest.bin $(B)/boot.bin $(B)/boot_usb.bin \
+     $(B)/ramtest.elf
+	@for f in mel007:32768 mel007_hangtest:32768 boot:4096 boot_usb:4096; do \
 	    n=$${f%%:*}; max=$${f##*:}; size=$$(wc -c < $(B)/$$n.bin); \
 	    echo "$$n: $$size bytes of $$max"; \
 	    [ $$size -le $$max ] || { echo "$$n does not fit"; exit 1; }; \
@@ -45,6 +49,9 @@ $(B)/fw_version.h: FORCE | $(B)
 
 $(B)/mel007.elf: $(FW_SRC) $(HEADERS) flash.ld $(B)/fw_version.h
 	$(CC) $(CFLAGS) $(FW_DEF) -T flash.ld -o $@ $(FW_SRC) -lgcc
+
+$(B)/mel007_hangtest.elf: $(FW_SRC) $(HEADERS) flash.ld $(B)/fw_version.h
+	$(CC) $(CFLAGS) $(HANG_DEF) -T flash.ld -o $@ $(FW_SRC) -lgcc
 
 # boot.bin: UART (J1) only, shows a progress bar on the screen.
 $(B)/boot.elf: $(BOOT_SRC) $(HEADERS) boot.ld $(B)/fw_version.h
@@ -71,6 +78,7 @@ ANALYZE := $(CC) $(CFLAGS) -fanalyzer -Werror -S -o /dev/null
 
 analyze: $(B)/fw_version.h
 	for f in $(FW_SRC) ramtest.c; do $(ANALYZE) $(FW_DEF) $$f || exit 1; done
+	$(ANALYZE) $(HANG_DEF) main.c
 	for f in $(BOOT_SRC); do $(ANALYZE) $(BOOT_DEF) $$f || exit 1; done
 	for f in $(BOOT_USB_SRC); do $(ANALYZE) $(BOOT_USB_DEF) $$f || exit 1; done
 
