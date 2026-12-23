@@ -1,9 +1,10 @@
 # MEL007 open firmware protocol
 
-Applies to the firmware ([firmware/main.c](../firmware/main.c), version
-0.3.x) and the bootloader in the LDROM
-([firmware/boot.c](../firmware/boot.c)). This is not the stock Anycubic
-`A`/`J` text protocol.
+Applies to the firmware ([firmware/main.c](../firmware/main.c)) from 0.3 to
+0.5.0 and to the bootloader 0.3 / 0.3U in the LDROM
+([firmware/boot.c](../firmware/boot.c)). The text describes 0.5.0 and says where
+older versions differ; [compatibility](#compatibility) is about newer ones. This is
+not the stock Anycubic `A`/`J` text protocol.
 
 Host implementation: [tools/mel007_host.py](../tools/mel007_host.py)
 (Python, pyserial).
@@ -39,7 +40,8 @@ CRC-8, polynomial 0x07, initial value 0, over everything after the sync
 byte. Every frame that arrives completely gets exactly one answer, sent
 after the command has been executed. The host waits for the answer before it
 sends the next frame; that is the flow control. Between two frames the
-display skips everything that is not `A5`.
+display skips everything that is not `A5`. The payload of an answer has at most
+256 bytes.
 
 | Status | Meaning |
 |---|---|
@@ -49,6 +51,7 @@ display skips everything that is not `A5`.
 | 3 | bad arguments: wrong length, outside the screen, and so on |
 | 4, 5 | reserved, never sent |
 | 6 | flash error (bootloader only) |
+| 7–255 | not used yet |
 
 What goes wrong is reported in this order:
 
@@ -98,12 +101,20 @@ same frame again does not help. So over J1
 | 0x09 | BOOTLOADER | – | – (then restart into the bootloader) |
 | 0x0A | BLIT_PAL | x, y, w, h (2 each), palette size n (1, at most 128), n colours (2 each), then codes (below); firmware 0.3.3 and later | – |
 
-PING flags: bit 0 = crystal running, bit 1 = receive buffer overflowed,
-bit 2 = the bootloader is answering, bit 3 = a USB host has configured the
-device, bit 4 = bootloader in rescue mode (finger at power-on), bit 5 =
-the firmware knows BLIT_PAL, bit 6 = BEEP plays in the background, bit 7 =
-the firmware has restarted after a hang ([watchdog](#watchdog)). Firmware 0.5.0
-and later has bits 6 and 7.
+PING flags, the last byte of the answer:
+
+| Bit | Value | Meaning |
+|---|---|---|
+| 0 | 0x01 | the crystal is running |
+| 1 | 0x02 | the receive buffer has overflowed since the last PING |
+| 2 | 0x04 | the bootloader is answering |
+| 3 | 0x08 | a USB host has configured the display |
+| 4 | 0x10 | the bootloader is in rescue mode (finger at power-on) |
+| 5 | 0x20 | the firmware knows BLIT_PAL; 0.3.3 and later |
+| 6 | 0x40 | BEEP plays in the background; 0.5.0 and later |
+| 7 | 0x80 | the firmware has restarted after a hang ([watchdog](#watchdog)), told once; 0.5.0 and later |
+
+Bits 5 to 7 are about the firmware: ignore them if bit 2 is set.
 
 BLIT_PAL codes, written one after the other until the payload ends; they
 must produce exactly w·h pixels:
@@ -182,6 +193,10 @@ takes 0.6 s more.
   keeps it in rescue mode**. So take the finger off a screen that hangs. RUN or
   a power cycle leaves the rescue mode.
 * The first PING afterwards is answered with flag bit 7, the next one without.
+  There may be an exception: if only the reset of the watchdog has helped and the
+  bootloader ran first, the flag and the text on the start screen can be missing.
+  The chip's manual does not say whether the register RSTSRC still names the
+  watchdog then.
 * A slow host does not trigger it: a frame may take any time, as long as no
   pause between two bytes is longer than 100 ms.
 * The bootloaders run without it.
@@ -227,7 +242,9 @@ they are wrong → RUN → PING until the firmware answers.
 The first 8 bytes are the start of the vector table, and the bootloader only
 looks at these to tell whether there is a valid firmware. In this order an update
 that breaks off, or finds an error when it compares, never leaves a bad firmware
-that starts.
+that starts. Only a power failure can do that, in two short moments: while the first
+page begins to be erased, and while the last of these 8 bytes are written (simulated).
+Then the rescue mode helps: a finger on the screen at power-on.
 
 When the bootloader runs:
 
@@ -240,7 +257,14 @@ When the bootloader runs:
   * otherwise: listens on J1 for 300 ms (`mel007_host.py PORT rescue
     file.bin` uses this window), then starts the firmware.
 * After firmware command 0x09: stays until RUN, or until 60 s pass without
-  a frame (then starts the firmware if it is valid).
+  a frame and then a second without any byte (then starts the firmware if it
+  is valid). The same goes for a bootloader that has heard something on J1 in
+  its 300 ms.
+
+A host that pings without a pause to catch those 300 ms has sent several PINGs
+by the time the bootloader looks, and maybe a part of one. So after the first
+answer with bit 2 it sends nothing for 0.5 s, and throws away what has arrived until
+then.
 
 Variants:
 
@@ -251,7 +275,38 @@ Variants:
 * `boot.bin` (`MEL007-BL 0.3`, J1 only): shows an orange bar and a
   progress bar that fills green while writing.
 
+## Compatibility
+
+Up to 1.0 and beyond, a host and a display of different versions work together,
+because the protocol only grows in these ways:
+
+* **New commands** get a number that was never used, and none that the bootloader (0x20 to
+  0x23) or the test image (0x7F) has. An older display refuses them.
+* **New flags** of PING tell what a display can do. A host ignores flags that it
+  does not know, and does not use a new command without its flag. All eight bits of
+  the flags byte are in use now.
+* So there can be **more bytes in the answer to PING**, but only between the 0 byte and
+  the last one. The flags byte always stays the last byte: a host takes it from
+  there and not from behind the 0 byte. (All hosts of this project since 0.3.2 do that.)
+* **New status codes** may come. For a host every status but 0 is an error.
+* Commands, answers and flags that exist keep their layout and their meaning.
+
+Pictures, touch and BEEP work in every combination of firmware, host tool and bridge of
+0.3.3, 0.4.x and 0.5.0, only without what the older side does not know (simulated). Two
+things to look out for:
+
+* **Update with the host tool of 0.5.0.** The older ones keep the serial port open while the
+  display restarts. If the port comes back under another name because of that, like
+  `/dev/ttyACM1` instead of `/dev/ttyACM0` on Linux, their update over USB ends with
+  `bootloader does not answer` before it has written anything (simulated). On the real
+  display updates with 0.3 on Windows and with 0.3.3 on a Raspberry Pi worked. Over J1 there
+  is no such problem.
+* A BLIT_RLE with a wrong number of pixels gets status 3 instead of 0 since 0.5.0.
+
 ## Measurements
+
+These are measured on the display, with the versions that they name. For 0.5.0 there are
+only [simulated](#simulated-firmware-050) numbers yet.
 
 Firmware 0.3.3 over USB on a Raspberry Pi 3 (Debian 13, dwc2 driver; the
 display sits behind the Pi's internal USB hub):
@@ -303,3 +358,28 @@ Endurance test over USB: port reopened 20 times, then 400 random commands
 boundaries): no error. Updates over USB three times in a row without
 error; an update deliberately interrupted after the erase leaves the
 bootloader waiting and is repaired by the next run.
+
+### Simulated, firmware 0.5.0
+
+**Not measured on a display.** Pictures from
+`python tools/chipsim/chipsim.py bench`, the other rows from the same
+[simulator](../tools/chipsim/README.md), without the time that the computer needs to
+encode the picture:
+
+| Operation | USB, PC | USB, Pi 3 | J1, 1 Mbaud |
+|---|---|---|---|
+| PING, round trip | 0.1 ms | 1.1 ms | 0.3 ms |
+| FILL whole screen | 25 ms | 26 ms | 25 ms |
+| Noise 480 × 320 (raw, 307 KB) | 496 ms, 620 KB/s | 499 ms, 615 KB/s | 3.07 s, 100 KB/s |
+| KlipperScreen page (BLIT_PAL, 15.5 KB) | 74 ms | 78 ms | 156 ms |
+| The same page as BLIT_RLE (28.8 KB) | 74 ms | 79 ms | 289 ms |
+| Changed label 100 × 30 | 3.9 ms | 4.8 ms | 11.4 ms |
+
+Firmware 0.4.0 in the same simulator, to compare with: noise 1.73 s on a PC, 2.66 s on a
+Pi 3 and 3.07 s over J1; the page as BLIT_PAL 168, 163 and 176 ms.
+
+With raw pixels over USB, and with FILL, the simulator was at most 7 % away from what was
+measured with 0.3 to 0.3.3. The speed over J1 cannot be compared: 60 KB/s were measured, but
+through an Arduino Uno. The 100 KB/s are for a direct UART, which nobody has tried. Nobody
+knows yet either whether a real computer sends as fast as the one in the simulator, and
+whether the panel takes the pixels at that speed.
