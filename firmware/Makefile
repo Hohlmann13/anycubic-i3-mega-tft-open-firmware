@@ -3,7 +3,7 @@
 # use build.ps1.
 #
 #   make                                 all images into build/
-#   make VERSION="MEL007-FW 0.4.1-dev"   stamp another version string
+#   make VERSION="MEL007-FW 0.5.0-test"  stamp another version string
 #   make CROSS=/opt/arm/bin/arm-none-eabi-
 #   make EXTRA=-Werror                   more compiler flags
 #   make analyze                         static analysis, stops at a finding

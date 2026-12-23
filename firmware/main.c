@@ -14,7 +14,7 @@
 #include "usb_cdc.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION      "MEL007-FW 0.4.0"
+#define FW_VERSION      "MEL007-FW 0.5.0-dev"
 #endif
 #define UART_BAUD       1000000u
 #define MADCTL_DEFAULT  0x28            /* landscape, BGR */

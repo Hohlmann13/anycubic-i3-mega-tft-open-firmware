@@ -1,6 +1,6 @@
 # Builds the MEL007 firmware (APROM), both bootloaders (LDROM) and the RAM
 # test on Windows. On Linux/macOS use the Makefile instead.
-# Optional: -Version "MEL007-FW 0.4.1-dev" to stamp another version string.
+# Optional: -Version "MEL007-FW 0.5.0-test" to stamp another version string.
 # This file may be distributed under the terms of the GNU GPLv3 license.
 param([string]$Version = "")
 $ErrorActionPreference = "Stop"
