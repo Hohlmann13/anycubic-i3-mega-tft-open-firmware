@@ -225,29 +225,41 @@ class LogFollower:
     """Reads what is appended to a log file. Klipper renames its log at
     midnight (klippy.log.2026-12-31) and starts a new one."""
 
+    TAIL = 200
+
     def __init__(self, path):
         self.path = path
         with open(path, "rb") as f:
             st = os.fstat(f.fileno())
-        self.inode, self.pos = st.st_ino, st.st_size
-        self.gap = False            # the end of a renamed file was not found
+            self.inode, self.pos = st.st_ino, st.st_size
+            self.tail = self.text_before(f)
+        self.gap = False            # the end of a file was not found
+
+    def text_before(self, f):
+        """The last bytes before our position."""
+        size = min(self.pos, self.TAIL)
+        f.seek(self.pos - size)
+        return f.read(size)
+
+    def is_ours(self, f):
+        """The file we have read so far? The inode alone does not tell: a new
+        file can get the one of a deleted file. The "Stats" in the last lines
+        are different every second."""
+        return os.fstat(f.fileno()).st_ino == self.inode and self.text_before(f) == self.tail
 
     def lines(self):
         """The new complete lines."""
         with open(self.path, "rb") as f:
-            st = os.fstat(f.fileno())
-            if st.st_ino != self.inode:
+            if not self.is_ours(f):             # renamed, deleted or emptied
                 yield from self.rest_of_renamed()
-                self.inode, self.pos = st.st_ino, 0
-            elif st.st_size < self.pos:         # emptied
-                self.pos = 0
+                self.inode, self.pos, self.tail = os.fstat(f.fileno()).st_ino, 0, b""
             yield from self.read(f)
 
     def rest_of_renamed(self):
         for name in glob.glob(glob.escape(self.path) + "*"):
             try:
                 with open(name, "rb") as f:
-                    if os.fstat(f.fileno()).st_ino == self.inode:
+                    if self.is_ours(f):
                         yield from self.read(f)
                         return
             except OSError:         # a folder, or a file that only root may read
@@ -265,6 +277,7 @@ class LogFollower:
             rest = lines.pop()                  # not complete yet
             for line in lines:
                 self.pos += len(line) + 1
+                self.tail = (self.tail + line + b"\n")[-self.TAIL:]
                 yield line.decode("utf-8", "replace")
 
 
