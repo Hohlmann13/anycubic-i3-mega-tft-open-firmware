@@ -26,6 +26,10 @@ env:
   # different ones, which may not even fit into their 4 KB.
   GCC_URL: https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v15.2.1-1.1/xpack-arm-none-eabi-gcc-15.2.1-1.1-linux-x64.tar.gz
   GCC_SHA256: da6a49ad4003944b823c6c93702a8787c922ab34bd7e918ec0eaf6933a9b1ff6
+  # The tests update from this release and go back to it. Always the one of the
+  # original repository, also in a fork.
+  OLD_FIRMWARE_URL: https://github.com/Hohlmann13/anycubic-i3-mega-tft-open-firmware/releases/download/v0.4.0/mel007.bin
+  OLD_FIRMWARE_SHA256: 2079838677d1245f561c62e233b718b1cb9e17774ab99755bb104822c80f2d89
 
 jobs:
   test:
@@ -73,6 +77,13 @@ jobs:
 
       - name: Check the shell scripts
         run: shellcheck pi/*.sh
+
+      - name: Get an older firmware for the tests
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+              --output ~/mel007-0.4.0.bin "$OLD_FIRMWARE_URL"
+          echo "$OLD_FIRMWARE_SHA256 *$HOME/mel007-0.4.0.bin" | sha256sum --check
+          echo "MEL007_FW_OLD=$HOME/mel007-0.4.0.bin" >> "$GITHUB_ENV"
 
       - name: Run the tests
         env:
