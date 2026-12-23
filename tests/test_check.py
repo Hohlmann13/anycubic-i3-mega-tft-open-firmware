@@ -290,6 +290,13 @@ class StepTest(CheckTest):
                     mh.CMD_FILL, *check.picture_commands(mock.Mock(pal=self.sim.pal))})
                 self.assertEqual(self.sim.rle_pixel_errors, 0)
 
+    def test_which_side_is_up(self):
+        """The person has to know that before the first picture."""
+        texts = []
+        self.check("--steps", "picture", answers=[
+            (check.SIDE_UP, lambda: texts.extend(self.sim.texts) or "")])
+        self.assertEqual(texts, [(96, 10, check.SIDE_UP)])
+
     def test_dots_have_runs_of_many_lengths(self):
         part = check.dots_picture()[:, :160].reshape(-1)
         lengths = set(ms.split_runs(part, 1 << 20)[1].tolist())

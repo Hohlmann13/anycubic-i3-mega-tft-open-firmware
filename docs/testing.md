@@ -76,11 +76,13 @@ python3 tools/mel007_check.py /dev/mel007 --steps link,touch    # only these
 * The exit code is 0 if nothing failed, and 1 if something did or if the check was
   stopped.
 
-**In `picture`** most groups are divided into upright parts, each drawn with another
-command: from left to right FILL (only plain colours), BLIT, BLIT_RLE, BLIT_PAL. So
-tell the program where you see something wrong. If the panel cannot take its pixels
-as fast as they come, a firmware with a slower bus helps. Give it with
-`--slow SLOW.bin`, and the program offers it when it is needed.
+**In `picture`** the display first says `THIS SIDE UP`. If it is mounted in portrait,
+tilt your head until you can read that: left, right, top and bottom are meant that way,
+in the texts of the program and in your answers. Most groups are divided into standing
+parts, each drawn with another command: from left to right FILL (only plain colours),
+BLIT, BLIT_RLE, BLIT_PAL. So tell the program where you see something wrong. If the panel
+cannot take its pixels as fast as they come, a firmware with a slower bus helps. Give it
+with `--slow SLOW.bin`, and the program offers it when it is needed.
 
 **In `sound`** nobody hears whether a tone has the right pitch. Without a number from a
 tuner app the report says `THE PITCH WAS NOT CHECKED`, and then it was not tested.

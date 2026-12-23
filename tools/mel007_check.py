@@ -341,6 +341,7 @@ def dots(dev):
 
 
 FRAME_COLOR, TITLE = 0xF800, "MEL007 TEST PATTERN"
+SIDE_UP = "THIS SIDE UP"    # the check knows nothing about the rotation of the bridge
 
 
 def framed_pattern():
@@ -732,7 +733,11 @@ class Check:
             raise Failed("far too slow: more than %d ms for a page" % PAGE_LIMIT)
 
     def picture(self):
-        self.ready("Now look at the display. There are %d groups of pictures." % len(PICTURES))
+        self.dev.fill(0, 0, W, H, 0x0000)
+        self.dev.text(96, 10, SIDE_UP, 4, 0xFFFF)
+        self.ready("Now look at the display. There are %d groups of pictures. If it is mounted in\n"
+                   "portrait, tilt your head until you can read %s. Left, right, top and\n"
+                   "bottom are meant that way, also in your answers." % (len(PICTURES), SIDE_UP))
         self.record["numbers"]["commands"] = COMMANDS
         wrong = []
         for name, run, expected in PICTURES:
