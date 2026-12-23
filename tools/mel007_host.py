@@ -115,6 +115,16 @@ def rgb565(r, g, b):
     return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
 
 
+def check_image(image):
+    """Raises ValueError if these bytes cannot be a firmware for the APROM."""
+    if not 8 <= len(image) <= APROM_SIZE:
+        raise ValueError("image size %d out of range" % len(image))
+    sp, pc = struct.unpack("<II", image[:8])
+    if not (0x20000000 < sp <= 0x20001000 and pc & 1
+            and VECTORS < pc < len(image)):
+        raise ValueError("this does not look like a MEL007 firmware image")
+
+
 class Mel007Error(Exception):
     pass
 
@@ -311,12 +321,7 @@ class Mel007:
 
     def flash_firmware(self, image, log=print):
         """Writes a firmware image (bytes, from address 0) into the APROM."""
-        if not 8 <= len(image) <= APROM_SIZE:
-            raise ValueError("image size %d out of range" % len(image))
-        sp, pc = struct.unpack("<II", image[:8])
-        if not (0x20000000 < sp <= 0x20001000 and pc & 1
-                and VECTORS < pc < len(image)):
-            raise ValueError("this does not look like a MEL007 firmware image")
+        check_image(image)
         image = image + b"\xff" * (-len(image) % 4)
         log("bootloader: %s" % self.enter_bootloader())
         erase = -(-len(image) // FLASH_PAGE) * FLASH_PAGE
