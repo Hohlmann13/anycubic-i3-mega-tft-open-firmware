@@ -46,6 +46,7 @@ import mel007_moonraker as mm  # noqa: E402
 PORT_ERRORS = (mh.Mel007Error,) + mh.PORT_ERRORS
 
 WIDTH, HEIGHT = mh.WIDTH, mh.HEIGHT
+LATE = 0.3          # seconds for a touch reading: usually some ms, a start takes 0.5 s
 DEFAULT_CALIBRATION = os.path.expanduser("~/.config/mel007/calibration.json")
 
 
@@ -716,8 +717,13 @@ class Bridge:
             return
         self.last_touch = now
         pressed, a, b = self.dev.touch()
+        seconds = time.monotonic() - now
         self.stats.polls += 1
-        self.stats.poll_time += time.monotonic() - now
+        self.stats.poll_time += seconds
+        if seconds > LATE and not self.dev.usb:
+            # After a power dip of some ms the request waited in the UART until the
+            # firmware had started. Nothing else tells that the picture is gone.
+            raise mh.Mel007Error("late answer over J1, the display has probably restarted")
         for kind, x, y in self.touch_filter.feed(pressed, a, b):
             self.stats.taps += kind == "down"
             pos = rotate_point(self.rotate, x, y)

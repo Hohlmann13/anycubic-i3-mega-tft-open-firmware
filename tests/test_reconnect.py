@@ -905,6 +905,37 @@ class ReconnectTest(ServiceTest):
         self.clock.after(self.REPAIR, lambda: setattr(self.line, "mute", False))
         self.assert_recovers("no answer", within=6)
 
+    def answer_late(self):
+        """The next answer comes 0.48 s later than usual."""
+        read = self.sim.read
+
+        def late(n):
+            self.sim.read = read
+            self.clock.sleep(0.48)
+            return read(n)
+
+        self.sim.read = late
+
+    def test_power_dip_over_j1(self):
+        """After some ms without power the firmware starts again and then answers the
+        request that has waited in its UART: no error, but the picture is gone."""
+        self.sim.usb = False
+
+        def dip():
+            self.sim.fb[:] = 0
+            self.answer_late()
+
+        self.clock.after(self.BREAK, dip)
+        self.run_bridge(self.BREAK + 4)
+        self.assert_shown()
+        self.assert_logged(["late answer over J1"], connections=2)
+
+    def test_late_answer_over_usb(self):
+        """There the port would be gone after a restart. It is just a busy Pi."""
+        self.clock.after(self.BREAK, self.answer_late)
+        self.run_bridge(self.BREAK + 4)
+        self.assert_logged([], connections=1)
+
     def test_garbage_instead_of_answers(self):
         rng = random.Random(2)
         garbage = iter(lambda: rng.randrange(256), None)

@@ -219,10 +219,15 @@ never itself or the CONFIG words. Same frames, same links.
 | 0x23 | RUN | – | – (then starts the firmware; status 3 if the APROM holds no valid firmware) |
 
 Update sequence (`mel007_host.py PORT flash file.bin`): PING → BOOTLOADER
-→ PING until bit 2 → ERASE over the file size → WRITE in 256-byte blocks,
-**the first block with the vector table last** (an interrupted update
-never looks like a valid firmware) → READ and compare → RUN → PING until
-the firmware answers.
+→ PING until bit 2 → ERASE over the file size → WRITE everything from
+address 8 on in blocks of 256 bytes → READ and compare → **WRITE the first
+8 bytes last** → READ and compare them, and ERASE the first page again if
+they are wrong → RUN → PING until the firmware answers.
+
+The first 8 bytes are the start of the vector table, and the bootloader only
+looks at these to tell whether there is a valid firmware. In this order an update
+that breaks off, or finds an error when it compares, never leaves a bad firmware
+that starts.
 
 When the bootloader runs:
 

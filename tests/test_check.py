@@ -290,6 +290,13 @@ class StepTest(CheckTest):
                     mh.CMD_FILL, *check.picture_commands(mock.Mock(pal=self.sim.pal))})
                 self.assertEqual(self.sim.rle_pixel_errors, 0)
 
+    def test_which_side_is_up(self):
+        """The person has to know that before the first picture."""
+        texts = []
+        self.check("--steps", "picture", answers=[
+            (check.SIDE_UP, lambda: texts.extend(self.sim.texts) or "")])
+        self.assertEqual(texts, [(96, 10, check.SIDE_UP)])
+
     def test_dots_have_runs_of_many_lengths(self):
         part = check.dots_picture()[:, :160].reshape(-1)
         lengths = set(ms.split_runs(part, 1 << 20)[1].tolist())
@@ -563,6 +570,7 @@ class WatchdogTest(CheckTest):
         """But it must not stay on the display."""
         self.assertEqual(self.check("--steps", "watchdog"), 1)
         self.assertEqual(self.results, [("watchdog", "passed")])
+        self.assertEqual(self.of("watchdog")["excused"], "")
         self.assertEqual((self.end["result"], self.end["reason"]),
                          ("FAILED", "the test image must not stay on the display"))
         self.assertIn("--flash mel007.bin", self.out)
@@ -729,6 +737,15 @@ class FlashTest(CheckTest):
                 self.assertEqual(self.of("write " + NEW)["numbers"]["compared"], compared)
                 self.assertEqual("SHA256 NOT COMPARED" in self.out, not compared)
                 self.assertEqual(", not compared" in self.text, not compared)
+
+    def test_sha256_from_windows(self):
+        path = self.file(NEW)
+        line = "%s *%s\r\n" % (check.Image(path).sha256, os.path.basename(path))
+        for encoding in "utf-16", "utf-8-sig":      # both with a byte order mark
+            with self.subTest(encoding), open(os.path.join(self.folder, "SHA256SUMS"), "wb") as f:
+                f.write(line.encode(encoding))
+                f.flush()
+                self.assertTrue(check.Image(path).compared)
 
     def test_only_y_writes(self):
         for answer in ("", "n", "no"):
@@ -926,6 +943,22 @@ class FlashTest(CheckTest):
                 self.assertEqual(self.round("--back", self.file(OLD)), 1)
                 self.assertEqual(self.on_display(), OLD if goes_back else NEW)
                 self.assertEqual("This has failed: touch." in self.out, goes_back)
+
+    def test_round_with_a_watchdog_that_helps_in_another_way(self):
+        """That is no reason to go back to a firmware without one, but no restart is."""
+        def again():
+            self.sim.switch_on(False)
+            return ""
+
+        for name, value, goes_back in (("nmi", False, False), ("tells", False, False),
+                                       ("watchdog", None, True)):
+            with self.subTest(name), mock.patch.object(self.sim, name, value):
+                self.sim.install(OLD)
+                self.assertEqual(self.round("--hangtest", self.file(HANG), "--back", self.file(OLD),
+                                            answers=[("Switch it off and on", again)] * 5), 1)
+                self.assertEqual(self.of("watchdog")["result"], "FAILED")
+                self.assertEqual(self.on_display(), OLD if goes_back else NEW)
+                self.assertEqual("This has failed: watchdog." in self.out, goes_back)
 
     def test_round_goes_back(self):
         options = ("--hangtest", self.file(HANG), "--back", self.file(OLD))
