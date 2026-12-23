@@ -165,6 +165,41 @@ You can close SSH now. The results are in `~/mel007-record/<date-time>/`:
   count as an error.
 * The summary quotes lines from the logs. Read them before you publish it.
 
+## A hang under the running bridge
+
+The step `watchdog` hangs the display while the service is stopped. That the service
+recovers by itself is a test by hand. It needs the test image on the display
+(`--flash mel007_hangtest.bin`; that this check ends with `FAILED` is right) and the
+service running again. In a second terminal follow its log with
+`journalctl -u mel007-screen -f`, and then, in bash:
+
+```
+printf '\xa5\x7f\x01\x00\x01\x8c' > /dev/mel007
+```
+
+This is the command 0x7F as raw bytes. No tool of this project can send it here,
+because each asks for the lock of the port that the service holds. The shell does not
+ask (read in the code of pyserial, not tried yet). The last two bytes choose the
+[hang](protocol.md#watchdog):
+
+| Hang | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| Last two bytes | `\x01\x8c` | `\x02\x85` | `\x03\x82` | `\x04\x97` | `\x05\x90` |
+
+Right is (simulated over USB and J1):
+
+* at once a line with `answer to 0x7f, expected 0x05`, then one or two other errors
+  while the display hangs;
+* one line `the display restarted by itself after a hang (watchdog)`: simulated 7 to 9 s
+  after the command, on a real display up to about 20 s;
+* then the whole picture, also with what KlipperScreen has changed meanwhile. The
+  service itself does not restart.
+
+If the log says `display says: crc` instead, the bytes met a picture on its way and the
+display does not hang (simulated, too): send them again. **Do not touch the screen during
+hang 5**: with CONFIG0.CBS = 0 the bootloader runs after it, and a finger keeps it in
+rescue mode. At the end write `mel007.bin` again.
+
 ## What was tested how
 
 All of it was done on **one** display, so far. The date is the one of the release
@@ -194,7 +229,7 @@ runs the real bootloader.
 | Installer, with `--rotate 90` and `270` | yes, without systemd | – | Pi 3, 0.4.0, 2026-12-19 |
 | Long print | – | – | **untested** |
 
-New since 0.4.1. **All of it is simulated only, the test on hardware is pending:**
+New since 0.4.1. **None of it was tested on hardware yet**, at most simulated:
 
 | Function | Simulated | On the real NUC120 | On a Raspberry Pi | Will be tested with |
 |---|---|---|---|---|
@@ -205,10 +240,14 @@ New since 0.4.1. **All of it is simulated only, the test on hardware is pending:
 | Watchdog | yes | pending | pending | `watchdog` |
 | Update that writes the vectors last | host side only | pending | pending | `--flash` |
 | Faster encoder and second thread of the bridge | yes | – | pending | `speed` |
-| Smaller pieces of a picture over J1 | yes | pending | pending | by hand |
-| Bridge: unplugged, hanging or restarted display, Xvfb that restarts | yes | – | pending | by hand |
+| Smaller pieces of a picture over J1, whole picture after a short power dip | yes | pending | pending | by hand |
+| Rescue over J1 (`rescue`): waits for silence before it writes | host side only | pending | – | by hand, needs J1 and CONFIG0.CBS = 0 |
+| Bridge: unplugged, hanging or restarted display, Xvfb that restarts | yes | – | pending | by hand, [the hang](#a-hang-under-the-running-bridge) |
+| Lock of the port against a second program | yes | – | pending | by hand: `ping` while the service runs is refused |
+| Calibration: ignores short taps, drawing up to the edge, English texts | yes | – | pending | by hand |
 | Sounds from Klipper: M300, melodies, click | yes, with a simulated Moonraker | – | pending | by hand |
 | New installer, uninstalling, `mel007_flash.sh` | yes, without systemd | – | pending | by hand |
+| Update entry for Moonraker | no, only read in Moonraker's source | – | pending | by hand, after the release of 0.5.0 |
 | Statistics and benchmark of the bridge | yes | – | pending | `speed`, by hand |
 | `mel007_record.py` | yes | – | pending | a long print |
 | `mel007_check.py` | yes | pending | pending | itself |
