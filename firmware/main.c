@@ -34,12 +34,17 @@ enum {                                  /* 4 and 5 are reserved, never sent */
 };
 
 static volatile uint32_t ms_ticks;
+static volatile uint32_t tone_left;     /* ms until the buzzer goes off, 0: it is */
+
+static void buzzer_off(void);
 
 /* ---- time ---- */
 
 void SysTick_Handler(void)
 {
     ms_ticks++;
+    if (tone_left && !--tone_left)
+        buzzer_off();
 }
 
 uint32_t millis(void)
@@ -279,16 +284,41 @@ static void reply(uint8_t cmd, uint8_t status, const uint8_t *p, uint16_t len)
         usb_flush();
 }
 
-/* ---- buzzer on PA12 (drives Q1) ---- */
+/* ---- buzzer on PA12 (drives Q1) ----
+ * The PWM plays the tones while the display goes on working. PA12 belongs to
+ * the PWM only while a tone plays. Else it is a GPIO that drives low: the
+ * output of a PWM that stands still is high, and that would be a current
+ * through the buzzer all the time. */
 
-#define BEEP_MAX_MS     2000    /* the display does nothing else meanwhile */
+#define BEEP_MAX_MS     2000
 #define BEEP_MIN_HZ     100
 #define BEEP_MAX_HZ     5000
+#define PWM_PRESCALE    8       /* 100 Hz fit into 16 bits; 1 would stop the clock */
 
-/* Plays whole periods, at least one, so that the pin is low again afterwards:
- * the length is rounded to them. */
+static void buzzer_init(void)
+{
+    CLK_CLKSEL1 = (CLK_CLKSEL1 & ~(3u << 28)) | (2u << 28);     /* from HCLK */
+    CLK_APBCLK |= APBCLK_PWM01_EN;
+}
+
+/* Also called by SysTick_Handler(), so whoever changes GCR_GPA_MFP while a
+ * tone plays has to keep that interrupt out. */
+static void buzzer_off(void)
+{
+    GCR_GPA_MFP &= ~GPA_MFP_PWM0;
+    PWMA_PCR = 0;
+}
+
+/* Starts a tone in place of the one that may be playing; ms = 0 is silence.
+ * It ends in SysTick_Handler(), up to 1 ms late. A tone that is shorter than
+ * its period gets one period, in whole ms: it starts low, so it could be over
+ * before anything is heard. */
 static void beep(uint32_t ms, uint32_t freq)
 {
+    tone_left = 0;              /* the interrupt stays away from the buzzer now */
+    buzzer_off();
+    if (!ms)
+        return;
     if (!freq)
         freq = 2700;
     if (freq < BEEP_MIN_HZ)
@@ -297,17 +327,27 @@ static void beep(uint32_t ms, uint32_t freq)
         freq = BEEP_MAX_HZ;
     if (ms > BEEP_MAX_MS)
         ms = BEEP_MAX_MS;
-    uint32_t periods = (ms * freq + 500) / 1000;
-    if (ms && !periods)
-        periods = 1;
-    uint32_t half = hclk / 2 / freq, n = 0, last = SYST_CVR;
+    if (ms * freq < 1000)
+        ms = (999 + freq) / freq;
+    uint32_t period = (hclk / PWM_PRESCALE + freq / 2) / freq;
 
-    for (uint32_t i = 2 * periods; i; i--) {
-        GPIO_PDIO(PORTA, 12) = !(i & 1);
-        while (n < half)
-            n += cycles_since(&last);
-        n -= half;              /* the next half is shorter if this was late */
-    }
+    /* The reset makes every tone start like the first one: where a channel
+     * goes on that was stopped in a period is not documented. The order is the
+     * one of the chip's manual. PCR gets CH0MOD before the period is set and
+     * CH0EN after it, because a change of CH0MOD clears CNR0 and CMR0. Only
+     * the pin comes last: until the start the output is high, and then it is
+     * low for half a period. */
+    GCR_IPRSTC2 |= IPRSTC2_PWM03_RST;
+    GCR_IPRSTC2 &= ~IPRSTC2_PWM03_RST;
+    PWMA_CSR = CSR0_DIV1;
+    PWMA_PPR = PWM_PRESCALE - 1;
+    PWMA_PCR = PCR_CH0MOD;
+    PWMA_CMR0 = period / 2 - 1;
+    PWMA_CNR0 = period - 1;
+    PWMA_POE = POE_POE0;
+    PWMA_PCR = PCR_CH0MOD | PCR_CH0EN;
+    GCR_GPA_MFP |= GPA_MFP_PWM0;
+    tone_left = ms + 1;         /* the first tick may come at once */
 }
 
 /* ---- resistive touch: layer A = PA0/PA2, layer B = PA1/PA3 (pull-up) ---- */
@@ -318,7 +358,11 @@ static void beep(uint32_t ms, uint32_t freq)
 
 static void touch_mode(uint32_t pmd, uint32_t analog, int hi, int lo)
 {
+    /* SysTick_Handler() writes this register at the end of a tone. Between the
+     * read and the write here that would be lost: PA12 would stay on the PWM. */
+    __asm__ volatile ("cpsid i" ::: "memory");
     GCR_GPA_MFP = (GCR_GPA_MFP & ~0xFu) | analog;
+    __asm__ volatile ("cpsie i" ::: "memory");
     GPIO_OFFD(PORTA) = (GPIO_OFFD(PORTA) & ~(0xFu << 16)) | (analog << 16);
     if (hi >= 0)
         GPIO_PDIO(PORTA, hi) = 1;
@@ -657,9 +701,9 @@ static void handle_frame(void)
             r[i] = v[i];
         r[sizeof(v) - 1] = 0;
         /* bit 0 crystal, 1 receive overflow, 3 configured by a USB host,
-         * 5 knows BLIT_PAL */
+         * 5 knows BLIT_PAL, 6 BEEP plays in the background */
         r[sizeof(v)] = (xtal_ok ? 1 : 0) | (rx_overflow ? 2 : 0)
-                       | (usb_ready() ? 8 : 0) | 0x20;
+                       | (usb_ready() ? 8 : 0) | 0x20 | 0x40;
         rx_overflow = 0;
         reply(cmd, ST_OK, r, sizeof(r));
         break;
@@ -726,12 +770,16 @@ static void handle_frame(void)
             reply(cmd, ST_ARGS, 0, 0);
             break;
         }
+        beep(0, 0);             /* a tone ends here, not with the reset */
         /* Answer first (reply() waits for USB), then restart into the
          * bootloader in the LDROM; the reset also drops the USB link. */
         reply(cmd, ST_OK, 0, 0);
         while (!(UA1_FSR & FSR_TE_FLAG))
             ;
         BOOT_MAGIC_ADDR = BOOT_MAGIC_STAY;
+        /* An interrupt between the three writes that unlock FMC_ISPCON would
+         * void them: the chip would come back with this firmware. */
+        __asm__ volatile ("cpsid i" ::: "memory");
         reboot_to(1);
         break;
     default:
@@ -748,6 +796,7 @@ int main(void)
     systick_start();
     panel_gpio_init();
     touch_init();
+    buzzer_init();
     uart_init();
     if (xtal_ok) {              /* USB needs the 48 MHz from the crystal PLL */
         usb_init();             /* includes 100 ms of USB disconnect */

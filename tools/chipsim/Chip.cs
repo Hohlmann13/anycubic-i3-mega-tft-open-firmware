@@ -57,6 +57,7 @@ class Chip
     public readonly AdcUnit Adc;
     public readonly UartUnit Uart;
     public readonly UsbUnit Usb;
+    public readonly PwmUnit Pwm;
     public readonly Board Board;
     public readonly Host Host;
 
@@ -92,9 +93,9 @@ class Chip
         Add(Adc = new AdcUnit(this));
         Add(Uart = new UartUnit(this));
         Add(Usb = new UsbUnit(this));
+        Add(Pwm = new PwmUnit(this));
         Add(new MissingUnit(this, "the watchdog", 0x40004000));
         Add(new MissingUnit(this, "timer 0/1", 0x40010000));
-        Add(new MissingUnit(this, "the PWM", 0x40040000));
         Add(new MissingUnit(this, "timer 2/3", 0x40110000));
         Board = new Board(this);
         Host = options.Uart ? (Host)new UartHost(this, requests) : new UsbHost(this, requests);
@@ -296,7 +297,10 @@ class Chip
             return unit.ReadByte(address - unit.Base);
         if (size == 2)
             throw unit.WrongSize(address - unit.Base);
-        return unit.Read(address - unit.Base);
+        uint value = unit.Read(address - unit.Base);
+        if (address == Options.TickAfterRead)
+            Core.ForceTick();
+        return value;
     }
 
     void WriteUnit(uint address, uint value, int size)
@@ -310,6 +314,8 @@ class Chip
             throw unit.WrongSize(address - unit.Base);
         else
             unit.Write(address - unit.Base, value);
+        if (address == Options.TickAfterWrite)
+            Core.ForceTick();
     }
 
     Unit Find(uint address, string action)

@@ -88,10 +88,11 @@ class StrictnessTest(unittest.TestCase):
         self.assertStops([0x4800, 0x4700] + halves(0x10000001), "jump to 0x10000000")
 
     def test_registers(self):
-        self.assertStops(read(0x40040000), "the PWM: register 0x40040000 is not modelled")
+        self.assertStops(read(0x40010000), "timer 0/1: register 0x40010000 is not modelled")
         self.assertStops(read(0x50000FFC), "register 0x50000ffc is not modelled")
         self.assertStops(read(0x50004008, load=0x7800), "access of the wrong size to GPIO")
         self.assertStops(read(0x40150018), "UART1 is used without its clock")
+        self.assertStops(read(0x40040000), "the PWM is used without its clock")
         self.assertStops(write(0x50004048, 0x7FFF) + write(0x50004048, 0xFFFF),
                          "WR pulse before all panel pins are push-pull outputs")
 
@@ -224,11 +225,125 @@ class UnitTest(unittest.TestCase):
             busy | channel_1, finished | channel_1 | valid, finished | channel_1,
             finished | channel_1 | valid | overrun])
 
+    def test_extra_ticks(self):
+        """SysTick comes between reading a register and writing it, or right
+        after that, unless the program has turned the interrupts off."""
+        # ldr r0, [r4]; stmia r6!, {r7}; str r0, [r4]
+        change = [0x6820, 0xC680, 0x6020]
+        code = write(0xE000E014, 0xFFFFFF) + write(0xE000E010, 7)       # a tick far away
+        code += load(4, GPA_MFP) + load(6, SRAM) + [0x2700]             # calls = 0
+        code += change + [0xC680]                                       # stmia r6!, {r7}
+        code += [0xB672] + change + [0xC680, 0xB662, 0xBF00, 0xC680] + STOP     # cpsid; cpsie; nop
+        handler = [0x3701, 0x4770]                                      # calls += 1; bx lr
+        for options, calls in (({}, [0, 0, 0, 0, 0]),
+                               ({"tick_after_read": GPA_MFP}, [1, 1, 1, 1, 2]),
+                               ({"tick_after_write": GPA_MFP}, [0, 1, 1, 1, 2])):
+            result = run(code + handler, vectors={15: len(code)}, **options)
+            self.assertEqual(logged(result, 5), calls)
+
     def test_reset_values(self):
         # what the manual lists for the Low Density parts
         for address, value in (0x5000021C, 0xFF), (0x50000214, 0xFFFFFFFF), (0x50004000, 0xFFFFFFFF):
             result = run(read(address) + load(6, SRAM) + [0xC601] + STOP)
             self.assertEqual(logged(result, 1), [value], hex(address))
+
+
+GPA_MFP, IPRSTC2, APBCLK, CLKSEL1 = 0x50000030, 0x5000000C, 0x50000208, 0x50000214
+PWM_BIT = 1 << 20                       # in IPRSTC2 and APBCLK
+PPR, CSR, PCR, CNR, CMR, PDR, CAPENR, POE = (
+    0x40040000 + offset for offset in (0, 4, 8, 0xC, 0x10, 0x14, 0x78, 0x7C))
+
+
+class PwmTest(unittest.TestCase):
+    """Channel 0 of the PWM on PA12, by the rules of the chip's manual."""
+    ON = [(APBCLK, PWM_BIT), (CLKSEL1, 0xEFFFFFFF)]     # clock from the CPU clock, 22.1184 MHz
+    # a tenth of the CPU clock; 100 clocks per period, high for the last 40
+    READY = [*ON, (CSR, 4), (PPR, 9), (PCR, 8), (CMR, 39), (CNR, 99), (POE, 1)]
+    # the pin comes last, because the output is high until the start
+    TONE = [*READY, (PCR, 9), (GPA_MFP, 1 << 12)]
+    LOW = (0x50004008, 0xEFFF)          # the level of PA12 while it is a GPIO
+
+    def play(self, *steps, **options):
+        """Steps are (register, value) or a number of turns of an empty loop."""
+        code = []
+        for step in steps:
+            if isinstance(step, tuple):
+                code += write(*step)
+            else:                       # ldr r2; subs r2, #1; bne; nop
+                code += load(2, step) + [0x3A01, 0xD1FD]
+        return run(code + STOP, **options)
+
+    def assertPlays(self, result, *tones):
+        """tones are (periods, clocks of the CPU per period, duty)"""
+        self.assertRegex(result.error, "0xde00")
+        got = [(tone.ms * tone.hz / 1000, 22118400 / tone.hz, tone.duty) for tone in result.tones]
+        np.testing.assert_allclose(np.reshape(got, (-1, 3)), np.reshape(tones, (-1, 3)), rtol=1e-3)
+
+    def test_waveform(self):
+        result = self.play(*self.TONE, 1510)            # 6040 cycles
+        self.assertPlays(result, (6, 1000, 0.4))
+        first, up, down, second = result.buzzer_edges[:4] * 22118.4     # low comes first
+        np.testing.assert_allclose([down - up, second - down], [400, 600], atol=8)
+        self.assertFalse(result.buzzer_on)
+        for divider, by in enumerate((2, 4, 8, 16)):
+            tone = [step if step[0] != CSR else (CSR, divider) for step in self.TONE]
+            self.assertPlays(self.play(*tone, 510 * by), (2, 1000 * by, 0.4))
+        # the reset value of CLKSEL1 is the internal oscillator, here the CPU clock as well
+        self.assertPlays(self.play(self.TONE[0], *self.TONE[2:], 510), (2, 1000, 0.4))
+
+    def test_new_values_wait_for_the_next_period(self):
+        change = [(CMR, 149), (CNR, 299)]
+        result = self.play(*self.TONE, 600, *change, 2500)
+        self.assertPlays(result, (3, 1000, 0.4), (3, 3000, 0.5))
+        # 0 holds the counter; the third pulse has no end then
+        self.assertPlays(self.play(*self.TONE, 600, (CNR, 0), 2500), (2, 1000, 0.4))
+
+    def test_silence(self):
+        """No tone, but where the channel does not run its output is high: for a
+        buzzer that is a current all the time."""
+        def without(register):
+            return [step for step in self.TONE if step[0] != register]
+        pin = self.TONE[-1]
+        silent = {                      # steps and the level of the pin
+            "not started": ([*self.READY, pin], True),
+            "prescaler 0": (without(PPR), True),
+            "mode set after the values": ([*without(PCR), (PCR, 9)], True),
+            "mode set twice": ([*self.READY, (PCR, 0), (PCR, 9), pin], True),
+            "output off": (without(POE), False),
+            "pin is GPIO": (without(GPA_MFP), False),
+            "reset": ([*self.TONE, (IPRSTC2, PWM_BIT), (IPRSTC2, 0)], False),
+        }
+        for name, (steps, level) in silent.items():
+            with self.subTest(name):
+                result = self.play(self.LOW, *steps, 1500)
+                self.assertPlays(result)
+                self.assertEqual(result.buzzer_on, level)
+
+    def test_stop_and_start_again(self):
+        off = [(GPA_MFP, 0), (PCR, 0)]
+        reset = [(IPRSTC2, PWM_BIT), (IPRSTC2, 0)]
+        self.assertPlays(self.play(self.LOW, *self.TONE, 510, *off, 3000, *reset, *self.TONE, 760),
+                         (2, 1000, 0.4), (3, 1000, 0.4))
+        # The pin still belongs to the PWM: it stays high after the stop that the
+        # manual recommends, and it may do so after another one.
+        for stop in [(CNR, 0), 300, (PCR, 0)], [(PCR, 0)]:
+            self.assertTrue(self.play(self.LOW, *self.TONE, 220, *stop, 3000).buzzer_on)
+
+    def test_what_the_manual_does_not_tell(self):
+        for message, steps in {
+            "one-shot mode is not modelled": [*self.READY, (PCR, 1)],
+            "starts again without a reset": [*self.TONE, 100, (PCR, 8), (PCR, 9)],
+            "gets its period after the start": [*self.ON, (PPR, 9), (PCR, 9), (CNR, 99)],
+            "gets another clock while it is enabled": [*self.TONE, (PPR, 19)],
+            "used without its clock": [*self.TONE, (APBCLK, 0), 1500],
+            "clock from source 0, which does not run": [*self.READY, (CLKSEL1, 0xCFFFFFFF),
+                                                        (PCR, 9)],
+            "bits 0x00000004 of register 0x40040008": [*self.ON, (PCR, 4)],
+            "bits 0x00000001 of register 0x40040078": [*self.ON, (CAPENR, 1)],
+            "register 0x40040014 is not modelled": [*self.ON, (PDR, 1)],
+        }.items():
+            with self.subTest(message):
+                self.assertRegex(self.play(*steps).error, message)
 
 
 # ---- arithmetic: an independent description in Python integers ----

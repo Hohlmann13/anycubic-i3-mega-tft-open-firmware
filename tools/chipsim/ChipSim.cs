@@ -59,6 +59,10 @@ class Options
     public double StartMs = -1;     // first request; -1: when the display is ready
     public double LimitMs = 60000;  // give up after this much simulated time
     public bool Profile = false;    // count the cycles per instruction
+    /* A SysTick interrupt more each time this register was read, or written: at
+     * the worst moment for a program that changes it, or that has to write
+     * several times in a row. */
+    public uint TickAfterRead = 0, TickAfterWrite = 0;
 
     public void Set(string argument)
     {
@@ -88,6 +92,8 @@ class Options
         case "start_ms": StartMs = value; break;
         case "limit_ms": LimitMs = value; break;
         case "profile": Profile = value != 0; break;
+        case "tick_after_read": TickAfterRead = (uint)value; break;
+        case "tick_after_write": TickAfterWrite = (uint)value; break;
         default: throw new ArgumentException("unknown option " + parts[0]);
         }
     }

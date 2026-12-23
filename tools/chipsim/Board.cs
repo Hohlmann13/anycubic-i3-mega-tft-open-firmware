@@ -314,7 +314,8 @@ class Buzzer
 
     public void PinChanged()
     {
-        bool now = chip.Gpio.PinMode(0, Pin) == 0 || (chip.Gpio.Out[0] >> Pin & 1) != 0;
+        bool now = (chip.Sys.PinFunction(0) >> Pin & 1) != 0 ? chip.Pwm.Output
+                   : chip.Gpio.PinMode(0, Pin) == 0 || (chip.Gpio.Out[0] >> Pin & 1) != 0;
         if (now == level)
             return;
         level = now;

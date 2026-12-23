@@ -25,9 +25,10 @@ class Mel007Sim:
     BEEP_HZ = (100, 5000)
 
     def __init__(self, fw_name="MEL007-FW 0.3", bl_name="MEL007-BL 0.1",
-                 usb=False, touch_script=None, pal=False):
+                 usb=False, touch_script=None, pal=False, tone=False):
         self.fw_name, self.bl_name, self.usb = fw_name, bl_name, usb
         self.pal = pal                      # firmware knows BLIT_PAL
+        self.tone = tone                    # firmware plays BEEP in the background
         self.fb = np.zeros((mh.HEIGHT, mh.WIDTH), np.uint16)
         self.aprom = bytearray(b"\xff" * mh.APROM_SIZE)
         self.bootloader = False
@@ -38,7 +39,7 @@ class Mel007Sim:
         self.is_open = True
         self.touch_script = touch_script    # callable or iterable of samples
         self.texts = []                     # (x, y, text), without what is cut off
-        self.beeps = []                     # (ms, Hz) of the tones that sound
+        self.beeps = []                     # (ms, Hz) of the tones, each up to the next BEEP
         self.frames = {}                    # command -> count
         self.rx_bytes = 0
         self.rle_pixel_errors = 0           # RLE streams with a wrong length
@@ -182,7 +183,8 @@ class Mel007Sim:
         if self._is_picture(cmd):
             self._reply(cmd, self._blit(cmd, p))
         elif cmd == mh.CMD_PING:
-            flags = 1 | (8 if self.usb else 0) | (mh.FLAG_PAL if self.pal else 0)
+            flags = 1 | (8 if self.usb else 0) | (mh.FLAG_PAL if self.pal else 0) \
+                | (mh.FLAG_TONE if self.tone else 0)
             self._reply(cmd, ST_OK, self.fw_name.encode() + b"\0" + bytes([flags]))
         elif cmd == mh.CMD_FILL:
             if len(p) != 10:
