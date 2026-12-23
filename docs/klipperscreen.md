@@ -8,12 +8,13 @@ turns touches into mouse clicks.
 ![KlipperScreen on the MEL007 display, driven by a Raspberry Pi 3 over USB](images/klipperscreen.jpg)
 
 > [!NOTE]
-> Runs on a Raspberry Pi 3 (Debian 13 "trixie", KlipperScreen with the X11
-> backend) over USB: KlipperScreen shows up, touch works, a full page takes
-> about 0.18 s with firmware 0.3.3. Use 0.3.3 or later on a Pi: up to
+> Tested on a Raspberry Pi 3 (Debian 13 "trixie", KlipperScreen with the X11
+> backend) over USB with 0.3.3 and 0.4.0: KlipperScreen shows up, touch works, a
+> full page takes about 0.18 s with firmware 0.3.3. Use 0.3.3 or later on a Pi: up to
 > 0.3.2 the same page took about 0.5 s (see
-> [protocol.md](protocol.md#measurements)). J1 on the Pi's own UART is
-> still untested; reports are welcome.
+> [protocol.md](protocol.md#measurements)). What is new in 0.5.0 has only run in
+> simulators yet: [testing.md](testing.md#what-was-tested-how) has the list. J1 on the
+> Pi's own UART is experimental, nobody has tried it; reports are welcome.
 
 ```
 KlipperScreen ──> Xvfb :99 (480×320, 16 bit) ──> /run/mel007/Xvfb_screen0
@@ -28,13 +29,14 @@ KlipperScreen ──> Xvfb :99 (480×320, 16 bit) ──> /run/mel007/Xvfb_scree
 
 | Link | Port on the Pi | Status |
 |---|---|---|
-| USB on J5 | `/dev/mel007` (udev rule, ID `1209:0001`) | tested on a Pi 3: 109 KB/s (a PC: 173 KB/s), updates over USB |
-| J1 through a USB-serial adapter | `/dev/ttyUSB0` / `/dev/ttyACM0` | tested from a PC (Arduino Uno as bridge): 60 KB/s |
-| J1 on the Pi's UART pins (GPIO 14/15), **no USB** | `/dev/serial0` | prepared, untested |
+| USB on J5 | `/dev/mel007` (udev rule, ID `1209:0001`) | tested on a Pi 3 with 0.3.3: 109 KB/s (a PC with 0.3: 173 KB/s), updates over USB |
+| J1 through a USB-serial adapter | `/dev/ttyUSB0` / `/dev/ttyACM0` | tested from a PC with 0.3 (Arduino Uno as bridge): 60 KB/s |
+| J1 on the Pi's UART pins (GPIO 14/15), **no USB** | `/dev/serial0` | [experimental](#using-j1-instead-of-usb), simulated only |
 
-Measured on the real display (details in [protocol.md](protocol.md)):
+Measured on the real display (details in [protocol.md](protocol.md#measurements), there
+are the [simulated numbers](protocol.md#simulated-firmware-050) for 0.5.0, too):
 
-| | J1 (Uno bridge, PC) | USB (PC) | USB (Pi 3, 0.3.3) |
+| | J1 (Uno bridge, PC, 0.3) | USB (PC, 0.3) | USB (Pi 3, 0.3.3) |
 |---|---|---|---|
 | Changed label 100 × 30 | 45 ms | 12 ms | |
 | Page change, flat UI | 114 ms | 76 ms | |
@@ -45,7 +47,9 @@ Measured on the real display (details in [protocol.md](protocol.md)):
 A page still builds up visibly from top to bottom: the panel has no
 second frame buffer, so the new picture appears as it arrives.
 
-USB is the fastest link and also powers the display: one cable is enough.
+USB is the fastest link and also powers the display: one cable is enough. Take the cable of
+the printer board out of J1: the board feeds 5 V into the display, and what it sends at
+power-on can keep the bootloader waiting (simulated).
 
 ## Installation on the Pi
 
@@ -76,16 +80,15 @@ USB is the fastest link and also powers the display: one cable is enough.
 3. If it says that you are new in the group `dialout`, reboot before you
    use the port yourself (calibration, test pattern, `mel007_flash.sh`).
    The screen works without that.
-4. Port and extra options live in `/etc/default/mel007`, for example
-   `MEL007_ARGS="--fps 15"`. After a change by hand:
-   `sudo systemctl restart mel007-screen`.
+4. Tap a few buttons. If the taps land beside them, [calibrate](#touch-calibration).
+   Everything else that you can change is in [Settings](#settings).
 
-Run the script again after a `git pull` and after moving the folder, since
-the services run from there. It renews everything it has installed and
-keeps the settings. If it stops half-way (no network, for example), it
-says so and can simply run again; KlipperScreen moves to the display only
-in its last step. It does not touch the link for [M300](#m300): after moving
-the folder, renew that one yourself.
+Run the script again after every update of this repository, and after moving the
+folder, since the services run from there. It renews everything it has installed,
+keeps the settings, and does no harm if nothing has changed. If it stops half-way
+(no network, for example), it says so and can simply run again; KlipperScreen
+moves to the display only in its last step. It does not touch the link for
+[M300](#m300): after moving the folder, renew that one yourself.
 
 Uninstall: `./pi/install_mel007.sh --uninstall`. KlipperScreen then runs
 on its own X server again. The settings, the calibration, the packages, the
@@ -93,54 +96,42 @@ group and what you have added to Moonraker and Klipper stay; the script
 prints how to remove them. Do that before you delete the folder.
 
 Logs: `journalctl -u mel007-screen -f`, see also
-[Troubleshooting](#troubleshooting). If the display is missing, the
+[Troubleshooting](#troubleshooting). If it shows nothing, your user may not read the
+log: put `sudo` in front. If the display is missing, the
 service waits and retries every 2 s. If the display waits in the
 bootloader, the service starts the firmware; if there is no valid
 firmware, or the display is in rescue mode, it logs that and leaves the
 display alone for `mel007_flash.sh`.
 
-## Using J1 instead of USB
+## Settings
 
-The display can also hang on the Pi's UART through the 4-wire cable on
-J1, like it used to on the printer board. Firmware, bootloader and bridge
-speak the same protocol there (1 Mbaud, 8N1).
+`/etc/default/mel007` has the settings of the services. The installer creates this file
+and changes only the port and the rotation in it, and only if you name them. After a change
+by hand:
 
-| J1 | Raspberry Pi header |
-|---|---|
-| `5V` | pin 2 or 4 (5 V) |
-| `VSS` | pin 6 (GND) |
-| `TX` (display sends) | pin 10, GPIO15 / RXD |
-| `RX` (display receives) | pin 8, GPIO14 / TXD |
-| `RST` | leave open |
+* port or options: `sudo systemctl restart mel007-screen`;
+* rotation or size: `sudo systemctl restart mel007-xvfb`. This is the X server, which reads
+  the size only when it starts; the bridge and KlipperScreen restart with it.
 
-No level shifter is needed: the NUC120 runs at 3.3 V like the Pi. Use a
-proper power supply, the Pi powers the display.
+| Line | Default | Meaning |
+|---|---|---|
+| `MEL007_PORT=` | `/dev/mel007` | port of the display; or `./pi/install_mel007.sh PORT` |
+| `MEL007_ROTATE=` | `0` | turns the picture clockwise by 0, 90, 180 or 270 degrees. Change it with `./pi/install_mel007.sh --rotate`, which also sets the next line and restarts everything ([Portrait](#portrait)) |
+| `MEL007_SIZE=` | `480x320` | size of the X screen; `320x480` for 90 and 270 |
+| `MEL007_ARGS=` | empty | the options below with blanks between them, for example `MEL007_ARGS="--beep-touch --fps 15"` |
 
-Enable the Pi's full UART (the mini UART of the Pi 3 cannot do 1 Mbaud
-reliably):
-
-```bash
-sudo raspi-config     # Interface Options -> Serial Port:
-                      # login shell over serial: No, hardware enabled: Yes
-echo -e "enable_uart=1\ndtoverlay=disable-bt" | sudo tee -a /boot/firmware/config.txt
-sudo systemctl disable hciuart
-sudo reboot
-```
-
-(On older Raspberry Pi OS releases the file is `/boot/config.txt`.)
-Afterwards `ls -l /dev/serial0` must point to `ttyAMA0`. Then
-`./pi/install_mel007.sh /dev/serial0`.
-
-J1 has no flow control: what arrives while the display draws a large area has
-to fit into its buffer of 1 KB. So the bridge sends pictures in smaller pieces
-there, of at most 13,000 pixels. That is safe with every firmware since 0.3.2
-and costs about 5 ms for a page (both simulated). The bridge takes the link for
-J1 if no USB host has set up the display (PING says so), so do not connect J5 to
-a computer at the same time.
-
-With "bootloader first" the bootloader listens on J1 for 300 ms after
-power-on. If a stray byte arrives then, it stays in the bootloader; the
-bridge notices and starts the firmware.
+| Option | Since | Meaning |
+|---|---|---|
+| `--beep-touch` | 0.5.0 | a [click](#click-and-tunes) on each touch |
+| `--beep-print` | 0.5.0 | a [tune](#click-and-tunes) when a print is finished or has failed |
+| `--moonraker PATH` | 0.5.0 | the Unix socket of Moonraker, if it is not `~/printer_data/comms/moonraker.sock` |
+| `--moonraker=` | 0.5.0 | with nothing after the equals sign: no connection to Moonraker, so no `M300` and no tunes |
+| `--stats MINUTES` | 0.5.0 | time between two lines with [statistics](#statistics-and-debugging) in the log, 60 if you do not set it; 0 turns them off |
+| `--debug` | 0.5.0 | logs every touch and the areas of every update. That is a lot, so only use it while looking for a problem |
+| `--one-thread` | 0.5.0 | does not encode the next part of a picture while one is sent. Only useful if the [benchmark](#how-fast-is-it) is faster with it |
+| `--fps N` | | at most so many updates of the picture per second, 20 if you do not set it |
+| `--calibration FILE` | | another file than `~/.config/mel007/calibration.json`, with its whole path: `~` does not work here. Give [`calibrate`](#touch-calibration) the same option |
+| `--pointer NAME` | | how touches reach X: `auto` (the default: `xtest`, or `xdotool` without python3-xlib), `xtest`, `xdotool`, `uinput` (untested) or `none` |
 
 ## Portrait
 
@@ -156,8 +147,6 @@ layout by itself, and the bridge turns the picture and the touch
 positions. Choose 90 or 270 so that the picture is upright the way the
 display is mounted; 180 turns landscape upside down. No firmware change,
 and the touch calibration stays valid (it works in panel coordinates).
-The setting lives in `/etc/default/mel007` (`MEL007_ROTATE` and
-`MEL007_SIZE`).
 
 320 pixels are narrow for KlipperScreen: buttons get small and long
 names are cut off sooner, so landscape remains the better choice unless
@@ -235,19 +224,16 @@ in front of `M300` if the moves before it have to be finished first.
 
 ### Click and tunes
 
-These are options in `/etc/default/mel007`, for example
-`MEL007_ARGS="--beep-touch --beep-print"`. Afterwards:
-`sudo systemctl restart mel007-screen`.
+Both are off until you put `--beep-touch` and `--beep-print` into `MEL007_ARGS`, see
+[Settings](#settings).
 
-| Option | Meaning |
-|---|---|
-| `--beep-touch` | a click of 10 ms on each touch, but not while something else plays |
-| `--beep-print` | a rising tune when a print is finished, a falling one when it has failed: after an error in the file, or if Klipper shuts down, restarts or goes away during the print. None if you cancel it, unless there was an error message in the 30 s before. Klipper itself has to read the file, as with prints from Mainsail, Fluidd or KlipperScreen |
-| `--moonraker PATH` | the Unix socket of Moonraker, if it is not `~/printer_data/comms/moonraker.sock` |
-| `--moonraker=` | with nothing after the equals sign: no connection to Moonraker, so no `M300` and no tunes |
-
-The click comes about 30 ms after the touch, and up to 80 ms while a page
-builds up (simulated).
+* **Click:** 10 ms on each touch, but not while something else plays. It comes about
+  30 ms after the touch, and up to 80 ms while a page builds up (simulated).
+* **Tunes:** a rising one when a print is finished, a falling one when it has failed:
+  after an error in the file, or if Klipper shuts down, restarts or goes away during the
+  print. There is none if you cancel it, unless there was an error message in the 30 s
+  before. Klipper itself has to read the file, as with prints from Mainsail, Fluidd or
+  KlipperScreen.
 
 Moonraker may restart at any time. The log says `no connection to Moonraker at
 ...` once, and the sounds are back within about half a minute. If two bridges
@@ -264,70 +250,6 @@ sudo systemctl start mel007-screen
 ```
 
 and `M300 S440 P500` in the console of Mainsail or Fluidd.
-
-## Test pattern without X
-
-```
-sudo systemctl stop mel007-screen
-python3 pi/mel007_screen.py pattern --port /dev/mel007
-sudo systemctl start mel007-screen
-```
-
-Sends a test pattern and measures the transfer (on Windows only the middle
-line, with `--port COMx`). Only one program at a time can use the port:
-while the service runs, others get "Could not exclusively lock port".
-
-## How fast is it?
-
-```
-sudo systemctl stop mel007-screen
-python3 pi/mel007_screen.py bench --port /dev/mel007 --json before.json
-# ... update the firmware or the bridge ...
-python3 pi/mel007_screen.py bench --port /dev/mel007 --compare before.json
-sudo systemctl start mel007-screen
-```
-
-The benchmark takes up to a minute, with `--quick` about 15 s, and works with
-every firmware since 0.3. It prints mean and maximum time, KB/s and the
-time the Pi computes (100 % is one core) for
-
-* PING and TOUCH: the shortest round trips;
-* a page as BLIT_PAL and as BLIT_RLE, encoded beforehand: only the link and
-  the display;
-* the same pages through the whole bridge, which also compares, encodes and
-  asks for touches, with and without its second thread;
-* a changed label, a pressed button, and a screen on which nothing changes;
-* noise as plain BLIT: the raw speed of the link.
-
-`--compare` puts the results next to those of an earlier `--json` file. That
-file has the versions and the type of the computer, but no names.
-
-## Statistics and debugging
-
-Every 60 minutes, and when the connection to the display ends, the service
-writes a line like this into its log, if anything happened in this time:
-
-```
-stats minutes=60.00 updates=742 kb=2210.5 update_ms=24.1 update_max_ms=171.9 polls=171240 poll_ms=1.13 taps=6 errors=0 reconnects=0 cpu=9.2 rss_mb=41.3
-```
-
-| Name | Meaning |
-|---|---|
-| `minutes` | the time this line is about, like everything else in it. An interval in which nothing happened has no line and counts nowhere |
-| `updates`, `kb` | changes of the picture and their size (KB = 1000 bytes) |
-| `update_ms`, `update_max_ms` | time for one, from reading the X screen to the last answer of the display: mean and longest |
-| `polls`, `poll_ms` | how often the display was asked for touches, and the mean time until it answered |
-| `taps` | touches that became a click |
-| `errors` | errors in the log that ended the connection or prevented a new one; each counts once per outage |
-| `reconnects` | how often the display worked again after that, or after a restart of Xvfb |
-| `cpu` | time the bridge computed, in percent of one core |
-| `rss_mb` | memory of the bridge in MB |
-
-The lines are made for programs, too: always these names in this order, with
-a number behind each. `--stats MINUTES` changes the interval, `--stats 0` turns the
-lines off. `--debug` logs every touch and the areas of every update; that is a
-lot, so only use it while looking for a problem. Both go into `MEL007_ARGS` in
-`/etc/default/mel007`.
 
 ## Firmware updates from the Pi
 
@@ -359,6 +281,15 @@ connection to the Pi breaks off. After an interrupted update the display
 waits in the bootloader and usually keeps its last picture: run the
 command again. Rescue for a hanging firmware is described in
 [jailbreak.md](jailbreak.md#9-rescue-without-a-debugger).
+
+After a new version you can check the display with
+`python3 tools/mel007_check.py /dev/mel007`, but not during a print: it shows pictures, plays
+tones and asks what you see and hear ([testing.md](testing.md#check-of-a-display)).
+
+The bridge and the firmware may have different versions (simulated with 0.3.3, 0.4.x and
+0.5.0). Sounds need 0.5.0 on both sides. If you update both, begin with this repository and
+write the firmware with its new tools: those of 0.4.1 and older can lose the display when it
+restarts for the update ([why](protocol.md#compatibility)).
 
 ## Updates through Moonraker
 
@@ -396,7 +327,7 @@ files of the new version and restarts `mel007-screen`. It leaves alone:
 
 * **the firmware of the display**: always a step of its own, see above;
 * the units, the udev rule and the packages: run
-  `./pi/install_mel007.sh` again if the changelog asks for it.
+  `./pi/install_mel007.sh` again after every update.
 
 Moonraker's "hard recovery" deletes the folder and clones it again. What
 git ignores is lost then, also `backups/`: keep a copy of the original
@@ -432,7 +363,8 @@ and the installer bring the newer version back.
 ## Troubleshooting
 
 First look at the log: `journalctl -u mel007-screen -n 30`. The commands
-below are for the folder of this repository.
+below are for the folder of this repository. If you do not know whether the display itself
+is the reason, let the [guided check](testing.md#check-of-a-display) test it.
 
 | Symptom | Cause | What to do |
 |---|---|---|
@@ -447,8 +379,121 @@ below are for the folder of this repository.
 | No sound | The firmware is older than 0.5.0, or there is no connection to Moonraker; the log has a line about either. If Klipper says `Unknown command:"M300"`, it does not know the macro | [Sounds](#sounds), and there [Testing the sounds](#testing-the-sounds) |
 | Touch mirrored or swapped, also after rotating | The calibration does not fit this display. The rotation is not the cause: it turns picture and touch together | [Calibrate](#touch-calibration), and rotate only with `./pi/install_mel007.sh --rotate` |
 | KlipperScreen is on HDMI again | The drop-in is gone; `systemctl cat KlipperScreen` must show `mel007.conf`. An update of KlipperScreen keeps it, `systemctl revert` does not | `./pi/install_mel007.sh` |
+| Log: `the display restarted by itself after a hang (watchdog)` | The firmware got stuck and has started again (0.5.0 and later). The picture and the touch are back, nothing is broken | Nothing. If it happens more than once, please report it with the lines before it |
+| Log: `ignoring calibration file ...` | The file is damaged, and the bridge uses the built-in values | [Calibrate](#touch-calibration) again |
+| Log: `late answer over J1, the display has probably restarted` | Mostly a short dip of the supply voltage | A better power supply, a shorter or thicker cable |
 | Service restarts all the time (`activating (auto-restart)`) | It ends right away: a wrong option in `/etc/default/mel007`, a missing package, or the clone was moved | `journalctl -u mel007-screen -u mel007-xvfb -n 30` has the reason. Correct the file, or run `./pi/install_mel007.sh` again |
 | Log: `rescue mode, waiting for a firmware update` | Something touched the screen at power-on: a finger, or a frame that presses on it | Switch the display off and on without touching it, or write a firmware with `./pi/mel007_flash.sh` |
+
+## Test pattern without X
+
+```
+sudo systemctl stop mel007-screen
+python3 pi/mel007_screen.py pattern --port /dev/mel007
+sudo systemctl start mel007-screen
+```
+
+Sends a test pattern and measures the transfer (on Windows only the middle
+line, with `--port COMx`). Only one program at a time can use the port:
+while the service runs, others get "Could not exclusively lock port".
+
+## How fast is it?
+
+```
+sudo systemctl stop mel007-screen
+python3 pi/mel007_screen.py bench --port /dev/mel007 --json before.json
+# ... update the firmware or the bridge ...
+python3 pi/mel007_screen.py bench --port /dev/mel007 --compare before.json
+sudo systemctl start mel007-screen
+```
+
+**Not during a print:** the benchmark keeps the Pi busy for up to a minute, with
+`--quick` for about 15 s. It works with every firmware since 0.3 and prints mean and
+maximum time, KB/s and the time the Pi computes (100 % is one core) for
+
+* PING and TOUCH: the shortest round trips;
+* a page as BLIT_PAL and as BLIT_RLE, encoded beforehand: only the link and
+  the display;
+* the same pages through the whole bridge, which also compares, encodes and
+  asks for touches, with and without its second thread;
+* a changed label, a pressed button, and a screen on which nothing changes;
+* noise as plain BLIT: the raw speed of the link.
+
+`--compare` puts the results next to those of an earlier `--json` file. That
+file has the versions and the type of the computer, but no names.
+
+## Statistics and debugging
+
+Every 60 minutes, and when the connection to the display ends, the service
+writes a line like this into its log, if anything happened in this time:
+
+```
+stats minutes=60.00 updates=742 kb=2210.5 update_ms=24.1 update_max_ms=171.9 polls=171240 poll_ms=1.13 taps=6 errors=0 reconnects=0 cpu=9.2 rss_mb=41.3
+```
+
+| Name | Meaning |
+|---|---|
+| `minutes` | the time this line is about, like everything else in it. An interval in which nothing happened has no line and counts nowhere |
+| `updates`, `kb` | changes of the picture and their size (KB = 1000 bytes) |
+| `update_ms`, `update_max_ms` | time for one, from reading the X screen to the last answer of the display: mean and longest |
+| `polls`, `poll_ms` | how often the display was asked for touches, and the mean time until it answered |
+| `taps` | touches that became a click |
+| `errors` | errors in the log that ended the connection or prevented a new one; each counts once per outage |
+| `reconnects` | how often the display worked again after that, or after a restart of Xvfb |
+| `cpu` | time the bridge computed, in percent of one core |
+| `rss_mb` | memory of the bridge in MB |
+
+The lines are made for programs, too: always these names in this order, with
+a number behind each. `--stats` and `--debug` change what is logged, see
+[Settings](#settings).
+
+## Using J1 instead of USB
+
+> [!NOTE]
+> **Experimental on the Pi's own UART:** nobody has tried it on a real Pi. Tested on the
+> display is only J1 through a USB-serial adapter on a PC, with firmware 0.3 and 0.3.2.
+> The rest is simulated. If you can choose, take USB: it is faster and has flow control.
+
+The display can also hang on the Pi's UART through a cable with 4 wires on
+J1, like it used to on the printer board. Firmware, bootloader and bridge
+speak the same protocol there (1 Mbaud, 8N1).
+
+| J1 | Raspberry Pi header |
+|---|---|
+| `5V` | pin 2 or 4 (5 V) |
+| `VSS` | pin 6 (GND) |
+| `TX` (display sends) | pin 10, GPIO15 / RXD |
+| `RX` (display receives) | pin 8, GPIO14 / TXD |
+| `RST` | leave open |
+
+No level shifter is needed: the NUC120 runs at 3.3 V like the Pi. Use a
+proper power supply, the Pi powers the display.
+
+Enable the Pi's full UART (the mini UART of the Pi 3 cannot do 1 Mbaud
+reliably):
+
+```bash
+sudo raspi-config     # Interface Options -> Serial Port:
+                      # login shell over serial: No, hardware enabled: Yes
+echo -e "enable_uart=1\ndtoverlay=disable-bt" | sudo tee -a /boot/firmware/config.txt
+sudo systemctl disable hciuart
+sudo reboot
+```
+
+(On older Raspberry Pi OS releases the file is `/boot/config.txt`.)
+Afterwards `ls -l /dev/serial0` must point to `ttyAMA0`. Then
+`./pi/install_mel007.sh /dev/serial0`.
+
+J1 has no flow control: what arrives while the display draws a large area has
+to fit into its buffer of 1 KB. So the bridge sends pictures in smaller pieces
+there, of at most 13,000 pixels. That is safe with every firmware since 0.3.2
+and costs about 5 ms for a page (both simulated). The bridge takes the link for
+J1 if no USB host has set up the display (PING says so), so do not connect J5 to
+a computer at the same time.
+
+With "bootloader first" the bootloader listens on J1 for 300 ms after
+power-on. If a stray byte arrives then, it stays in the bootloader; the
+bridge notices and starts the firmware.
 
 ## How the bridge works
 
@@ -472,6 +517,9 @@ below are for the folder of this repository.
   Only the thread that owns the port sends the tones, one at a time: while it
   waits for the next change, or between the pieces of a large update. The
   display answers at once and plays in the background.
+* The watchdog of the firmware (0.5.0 and later) starts a display that hangs again,
+  usually after 7 s ([protocol.md](protocol.md#watchdog)). The bridge has noticed the hang
+  by then and connects again within about 2 s after the display is back (simulated).
 * If the display takes no data for 5 s, gives no answer for 3 s or is
   unplugged, or if Xvfb is gone, the bridge closes everything and tries
   again every 2 s. It does so, too, if a touch reading over J1 takes more than
@@ -482,14 +530,4 @@ below are for the folder of this repository.
   stays pressed. A finger that is still on the screen when the bridge is
   back counts only after it was lifted.
 
-Offline tests against the simulated display
-([tools/mel007_sim.py](../tools/mel007_sim.py)):
-`python -m unittest discover -s tests -v`. `test_mel007_screen.py` covers
-XWD variants, encodings, area detection, touch filter, calibration and the
-update through the bootloader; `test_reconnect.py` covers what happens when
-the display hangs, restarts or is unplugged and when the X server goes away;
-`test_moonraker.py` and `test_sounds.py` cover the sounds with a simulated
-Moonraker; `test_encoding.py` compares the bytes on the wire with those of
-simple encoders; `test_bench.py` covers the benchmark; `test_j1.py` sends
-pictures over J1 to the real firmware in the
-[chip simulator](../tools/chipsim/README.md).
+How all of this is tested without a display: [testing.md](testing.md#offline-tests).
