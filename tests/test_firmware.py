@@ -602,13 +602,17 @@ class SpeedTest(FirmwareTest):
     get slower by accident. Every limit also has to hold on a chip that is
     slower than what was measured ("pessimistic")."""
     HOSTS = [(model, timing) for model in ("pi", "pc") for timing in ("calibrated", "pessimistic")]
-    # ms for the same page with firmware 0.4.0 at these hosts, simulated as well
+    # ms for the same page, and for a label of 100 x 30 on it, with firmware
+    # 0.4.0 at these hosts, simulated as well
     PAGE_0_4_0 = [163.3, 192.6, 167.8, 208.9]
+    LABEL_0_4_0 = [10.7, 11.2, 8.1, 10.3]
 
     @classmethod
     def setUpClass(cls):
+        page = testpics.page(0)
         pictures = {"raw": chipsim.bridge_frames([testpics.noise(1)], "raw")[0],
-                    "page": chipsim.bridge_frames([testpics.page(0)])[0]}
+                    "page": chipsim.bridge_frames([page])[0],
+                    "label": chipsim.bridge_frames([page, testpics.label_change(page)])[1]}
         requests = {name: [request for request, _ in frames] for name, frames in pictures.items()}
         cls.raw_size = sum(map(len, requests["raw"]))
         jobs = {(name, *host): ((IMAGE, requests[name], *host), {})
@@ -627,9 +631,10 @@ class SpeedTest(FirmwareTest):
         result = self.results["raw", "pi", "calibrated"]
         self.assertLess(result.naks / result.packets, 0.1)
 
-    def test_page(self):
-        for host, before in zip(self.HOSTS, self.PAGE_0_4_0):
-            self.assertLess(self.results[("page", *host)].total_ms, before / 1.6, host)
+    def test_page_and_label(self):
+        for name, times in ("page", self.PAGE_0_4_0), ("label", self.LABEL_0_4_0):
+            for host, before in zip(self.HOSTS, times):
+                self.assertLess(self.results[(name, *host)].total_ms, before / 1.7, (name, host))
 
     def test_interrupts_wait_only_briefly(self):
         # The FIFO of the UART is full after 160 us at 1 Mbaud. The longest wait

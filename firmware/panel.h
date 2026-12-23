@@ -41,7 +41,7 @@ void panel_cmd(uint8_t c);
 void panel_data(uint16_t d);
 void panel_window(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
 void panel_end(void);
-void panel_repeat(uint16_t color, uint32_t n);   /* inside a window */
+void panel_run(uint16_t color, uint32_t n);      /* see panel_repeat() */
 void panel_fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                 uint16_t color);
 uint16_t panel_text(uint16_t x, uint16_t y, const char *s, uint8_t scale,
@@ -55,6 +55,17 @@ static inline void panel_pixel(uint16_t color)
     GPIO_DOUT(PORTB) = b & ~BUS_B_WR;
     WR_HOLD();
     GPIO_DOUT(PORTB) = b;
+}
+
+/* Write n pixels of one colour inside a window. Many are alone, above all in
+ * anti-aliased text: for one, a call and the start of the loop would take
+ * longer than the pixel. */
+static inline void panel_repeat(uint16_t color, uint32_t n)
+{
+    if (n == 1)
+        panel_pixel(color);
+    else
+        panel_run(color, n);
 }
 
 #endif
