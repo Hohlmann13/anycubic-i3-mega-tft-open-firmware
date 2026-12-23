@@ -1,0 +1,746 @@
+# Tests of the real firmware: mel007.bin runs in the chip simulator
+# (tools/chipsim) and gets its frames from the project's own host code.
+# Everything here is simulated and does not replace a test on the display.
+#
+#   MEL007_FW=path          test this image, not firmware/build/mel007.bin
+#   MEL007_REQUIRE_FW=1     fail if something is missing, do not skip (CI)
+import glob
+import hashlib
+import os
+import re
+import struct
+import sys
+import unittest
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for folder in ("tools", "pi", os.path.join("tools", "chipsim")):
+    sys.path.insert(0, os.path.join(ROOT, folder))
+
+import chipsim                      # noqa: E402
+import mel007_host as mh            # noqa: E402
+import mel007_screen as ms          # noqa: E402
+import mel007_testpics as testpics  # noqa: E402
+from mel007_sim import Mel007Sim    # noqa: E402
+
+FIRMWARE = os.path.join(ROOT, "firmware")
+IMAGE = os.environ.get("MEL007_FW") or os.path.join(FIRMWARE, "build", "mel007.bin")
+STACK_RESERVE = 256         # bytes that stay free between .bss and the stack
+WHITE, RED = 0xFFFF, 0xF800
+
+
+# ---- what the tests need ----
+
+def unavailable(reason):
+    """Skips the test, but in the CI that would hide that nothing is tested."""
+    if os.environ.get("MEL007_REQUIRE_FW") == "1":
+        raise RuntimeError(reason)
+    raise unittest.SkipTest(reason)
+
+
+def elf_of(image):
+    return os.path.splitext(image)[0] + ".elf"
+
+
+def check_image(image, variable, script):
+    """The image has to be there with its ELF file and must not be older than
+    its source: the C files in a variable of the Makefile, the linker script
+    and all headers. MEL007_FW may name an old image on purpose."""
+    for path in (image, elf_of(image)):
+        if not os.path.exists(path):
+            unavailable("%s is missing: build it with firmware/Makefile or "
+                        "firmware/build.ps1" % path)
+    if os.environ.get("MEL007_FW"):
+        return
+    with open(os.path.join(FIRMWARE, "Makefile"), encoding="utf-8") as f:
+        names = re.search(r"^%s\s*:=(.*)$" % variable, f.read(), re.M).group(1).split()
+    for path in [os.path.join(FIRMWARE, name) for name in names + [script]] \
+            + glob.glob(os.path.join(FIRMWARE, "*.h")):
+        if os.path.getmtime(path) > os.path.getmtime(image):
+            unavailable("%s is newer than %s: rebuild the firmware" % (path, image))
+
+
+def setUpModule():
+    check_image(IMAGE, "FW_SRC", "flash.ld")
+    if not chipsim.find_compiler():
+        unavailable("no C# compiler for the chip simulator, see tools/chipsim/README.md")
+
+
+# ---- frames ----
+
+NAMES = {getattr(mh, name): name[4:] for name in dir(mh) if name.startswith("CMD_")}
+
+
+def frame(cmd, payload=b"", crc_error=0):
+    """A frame of the host; with crc_error=1 one bit of the CRC is wrong."""
+    body = struct.pack("<BH", cmd, len(payload)) + payload
+    return bytes([mh.SYNC_HOST]) + body + bytes([mh.crc8(body) ^ crc_error])
+
+
+def answer(cmd, status=0, payload=b""):
+    """The frame of the display that answers it."""
+    body = struct.pack("<BBH", cmd, status, len(payload)) + payload
+    return bytes([mh.SYNC_DEV]) + body + bytes([mh.crc8(body)])
+
+
+def rect(x, y, w, h):
+    return struct.pack("<4H", x, y, w, h)
+
+
+def fill(x, y, w, h, color):
+    return frame(mh.CMD_FILL, struct.pack("<5H", x, y, w, h, color))
+
+
+def text(x, y, scale, string, color=WHITE, background=0):
+    return frame(mh.CMD_TEXT,
+                 struct.pack("<HHBHH", x, y, scale, color, background) + string)
+
+
+def describe(request):
+    """A frame in words, for messages."""
+    name = NAMES.get(request[1], "command %02X" % request[1])
+    if len(request) > 12 and (name.startswith("BLIT") or name == "FILL"):
+        name += " x=%d y=%d w=%d h=%d" % struct.unpack_from("<4H", request, 4)
+    return "%s, %d bytes" % (name, len(request))
+
+
+PING = frame(mh.CMD_PING)
+CLEAR = fill(0, 0, mh.WIDTH, mh.HEIGHT, 0)
+
+
+# ---- tests ----
+
+class FirmwareTest(unittest.TestCase):
+    """Base class with what every run has to fulfil, whatever the host sends."""
+    maxDiff = None
+
+    def simulate(self, requests, model="pc", timing="calibrated", **options):
+        result = chipsim.run(IMAGE, requests, model, timing, **options)
+        self.assertSound(result)
+        return result
+
+    def assertSound(self, result, text_outside=False):
+        """text_outside: there may be TEXT that does not fit on the screen. The
+        firmware does not check that yet."""
+        self.assertIsNone(result.error)
+        self.assertEqual(result.violations, [])
+        self.assertEqual(result.ignored_writes, [])
+        self.assertEqual(result.uart_overruns, 0)
+        free = result.stack_low - chipsim.Elf(elf_of(IMAGE)).symbols["_ebss"]
+        self.assertGreaterEqual(free, STACK_RESERVE,
+                                "the stack comes too close to the variables")
+
+        outside = {got.command for got in result.answers if got.bad_windows}
+        self.assertLessEqual(outside, {mh.CMD_TEXT} if text_outside else set(), result.bad_windows)
+        self.assertEqual(result.bad_window_count, sum(got.bad_windows for got in result.answers),
+                         "in the start screen: %s" % result.bad_windows)
+        self.assertQuiet(result)
+
+    def assertQuiet(self, result):
+        """Only the start and BEEP make a noise, and the buzzer is off at the
+        end: left on, a current would flow through it all the time."""
+        edges = result.buzzer_edges
+        self.assertTrue(result.buzzer_start)            # pulled up until the firmware starts
+        self.assertEqual(len(edges) % 2, 1, "the buzzer stays on")
+        for n, got in enumerate(result.answers):
+            if n == 0:
+                edges = edges[edges >= got.start_ms]
+            if got.command == mh.CMD_BEEP:
+                edges = edges[(edges < got.start_ms) | (edges > got.start_ms + got.ms)]
+        if result.answers:
+            self.assertEqual(edges.tolist(), [], "the buzzer pin moves without BEEP")
+
+    def assertPing(self, raw, flags):
+        """raw is a whole answer to PING with exactly these flags."""
+        self.assertRegex(raw, rb"(?s)^\x5a\x01\x00..MEL007-FW [ -~]+\0..$")
+        self.assertEqual(raw, answer(mh.CMD_PING, 0, raw[5:-1]))
+        self.assertEqual("%#04x" % raw[-2], "%#04x" % flags)
+
+
+def random_updates(picture, count):
+    """Pictures of which each differs from the one before in one rectangle."""
+    random = np.random.RandomState(1)
+    for n in range(count):
+        w, h = (random.randint(1, limit + 1)
+                for limit in ((480, 320), (60, 60), (480, 3), (3, 320))[n % 4])
+        x, y = random.randint(481 - w), random.randint(321 - h)
+        kind = n // 4 % 4
+        if kind == 0:
+            content = random.randint(0, 65536, (h, w))
+        elif kind == 1:                                 # more than the palette holds
+            content = random.choice(random.randint(0, 65536, 200), (h, w))
+        elif kind == 2:
+            content = random.randint(0, 2, (h, w)) * WHITE
+        else:
+            content = random.randint(0, 65536)
+        picture = picture.copy()
+        picture[y:y + h, x:x + w] = content
+        yield picture
+
+
+class PictureTest(FirmwareTest):
+    """Pictures from the bridge, on every link and in every encoding."""
+
+    RUNS = [("pal", "pc", "calibrated"), ("pal", "pi", "calibrated"),
+            ("pal", "uart", "calibrated"), ("pal", "pc", "no waits"),
+            ("pal", "pc", "pessimistic"),
+            ("rle", "pi", "calibrated"), ("rle", "uart", "calibrated"),
+            ("rle", "pc", "no waits"),
+            ("raw", "pi", "calibrated"), ("raw", "uart", "calibrated"),
+            ("raw", "pc", "no waits")]
+
+    # Limits for the panel bus in CPU cycles of 20.8 ns. The controller of the
+    # panel is unknown, so no data sheet allows less. They have to hold without
+    # any wait states, which is faster than the chip can be.
+    LIMITS = {"low": 3, "high": 2, "period": 5, "setup": 3}
+    # These loops do not reach the limit on their own: WR is low, and the data
+    # lines are stable before it rises, for two cycles. Only the wait state of
+    # the GPIO makes it three on the chip (tools/chipsim/README.md, "Timing").
+    # Whoever changes that code also takes it out of this list.
+    TWO_CYCLES = {"commands", "start screen", "FILL", "TEXT"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.frames = {encoding: cls.frames_for(encoding) for encoding in ("pal", "rle", "raw")}
+        jobs = {run: ((IMAGE, [request for request, _ in cls.frames[run[0]]] + [PING],
+                       *run[1:]), {}) for run in cls.RUNS}
+        cls.results = chipsim.run_all(jobs)
+
+    @staticmethod
+    def frames_for(encoding):
+        """[(frame, picture_crc after it)], starting with a black screen"""
+        pictures = [ms.test_pattern(), testpics.stripes(), testpics.noise(1)]
+        if encoding != "raw":           # 307 KB for each picture
+            page = testpics.page(2)
+            pictures += [testpics.checker(), testpics.solid(0xF81F), testpics.page(0),
+                         testpics.page(1), page, testpics.label_change(page)]
+            pictures += random_updates(pictures[-1], 60)
+        return [(CLEAR, chipsim.picture_crc(testpics.solid(0)))] \
+            + sum(chipsim.bridge_frames(pictures, encoding), [])
+
+    def test_pictures_are_exact(self):
+        for run, result in self.results.items():
+            with self.subTest(run):
+                self.assertSound(result)
+                self.check(self.frames[run[0]], result, *run[1:])
+                self.assertEqual(result.pixels_outside, 0)
+                # 0x02 would be a receive overflow, 0x08 is the USB host
+                self.assertPing(result.answers[-1].raw, 0x21 if run[1] == "uart" else 0x29)
+
+    def test_usb_is_not_slower(self):
+        # raw pixels on a Raspberry Pi 3: 109 KB/s on the display (docs/protocol.md)
+        frames = [request for request, _ in self.frames["raw"]]
+        answers = self.results["raw", "pi", "calibrated"].answers
+        ms = answers[len(frames)].start_ms - answers[1].start_ms        # without CLEAR and PING
+        self.assertGreater(sum(map(len, frames[1:])) / ms, 100)
+
+    def check(self, frames, result, *run):
+        for n, ((request, crc), got) in enumerate(zip(frames, result.answers)):
+            self.assertEqual(got.raw, answer(request[1]), "frame %d: %s" % (n, describe(request)))
+            if got.picture_crc != crc:
+                requests = [request for request, _ in frames[:n + 1]]
+                self.fail("frame %d: %s: %s" % (n, describe(request),
+                                                self.difference(requests, *run)))
+
+    @staticmethod
+    def difference(requests, *run):
+        """What is wrong on the panel after these requests."""
+        shown = chipsim.run(IMAGE, requests, *run).picture
+        display = Mel007Sim(pal=True)
+        display.write(b"".join(requests))
+        y, x = np.nonzero(shown != display.fb)
+        return "%d pixels are wrong, x %d-%d, y %d-%d, the first is %04X instead of %04X" % (
+            len(x), x.min(), x.max(), y.min(), y.max(), shown[y[0], x[0]],
+            display.fb[y[0], x[0]])
+
+    def test_bus_timing(self):
+        for timing, two_cycles in ("calibrated", set()), ("no waits", self.TWO_CYCLES):
+            with self.subTest(timing):
+                shortest = self.shortest_times(timing)
+                self.assertLessEqual({"commands", "start screen", "FILL", "TEXT", "BLIT",
+                                      "BLIT_RLE", "BLIT_PAL"}, set(shortest))
+                too_short = {what for what, times in shortest.items()
+                             for field, limit in self.LIMITS.items()
+                             if getattr(times, field) < limit}
+                self.assertEqual(too_short, two_cycles, shortest)
+                for what in too_short:
+                    self.assertGreaterEqual(min(shortest[what].low, shortest[what].setup), 2)
+
+    def shortest_times(self, timing):
+        """{what the firmware writes to the panel: BusTiming}"""
+        others = [CLEAR, fill(479, 319, 1, 1, 0xA5A5), fill(7, 7, 2, 1, WHITE),
+                  text(3, 5, 1, b"Hello 12"), text(100, 200, 4, b"%-/?", 0xA5A5, 0x5A5A),
+                  frame(mh.CMD_RAW, b"\x36\x28"), frame(mh.CMD_RAW, bytes(64))]
+        runs = [(others, self.simulate(others, timing=timing))]
+        runs += [([request for request, _ in self.frames[run[0]]], result)
+                 for run, result in self.results.items() if run[2] == timing]
+        shortest = {}
+        for requests, result in runs:
+            times = [("commands", result.start_commands), ("start screen", result.start_pixels)]
+            for request, got in zip(requests, result.answers):
+                times += [("commands", got.commands), (NAMES[request[1]], got.pixels)]
+            for what, time in times:
+                if time.low is not None:
+                    shortest[what] = shortest.get(what, chipsim.BusTiming()) + time
+        return shortest
+
+
+class CommandTest(FirmwareTest):
+    """What the pictures do not reach."""
+
+    def test_start_screen(self):
+        result = self.simulate([])
+        self.assertTrue(result.panel_on)
+        self.assertEqual((result.panel_format, result.panel_madctl), (0x55, 0x28))
+        bars = [WHITE, 0xFFE0, 0x07FF, 0x07E0, 0xF81F, RED, 0x001F, 0]
+        np.testing.assert_array_equal(result.picture[290:], np.tile(np.repeat(bars, 60), (30, 1)))
+        np.testing.assert_array_equal(result.picture[:12, 468:], RED)
+        np.testing.assert_array_equal(result.picture[:8, :468], 0x001F)
+
+    def test_pins(self):
+        """What the pins do between two commands, see docs/hardware.md. mode has
+        two bits for each pin: 0 input, 1 output, 3 weak pull-up."""
+        ports = self.simulate([PING, CLEAR]).ports      # black: the data lines are low
+        unused = chipsim.Port(0xFFFFFFFF, input_off=0, output=0xFFFF, mask=0, function=0)
+        self.assertEqual(ports, {
+            # D4 to D11, D13 to D15; PA12, the buzzer, is off; PA0 and PA2 pull
+            # one layer of the touch foil down, PA1 and PA3 listen to the other.
+            # The mask protects these five from the pixels.
+            "A": chipsim.Port(0x55555511, input_off=0, output=0x000A, mask=0x100F, function=0),
+            # D0 to D3, D12, WR; PB4 and PB5 are the UART. Nobody knows what PB8
+            # is for, so it stays as the chip starts it.
+            "B": chipsim.Port(0x7DFFFF55, input_off=0, output=0xEFF0, mask=0, function=0x30),
+            "C": unused._replace(mode=0xFFFF5FFF),      # RS and CS, both high
+            "D": unused, "E": unused})
+
+    def test_touch_draws_until_the_host_comes(self):
+        finger = [chipsim.Request(touch=touch, timeout_ms=60)
+                  for touch in ((596, 2870), (3188, 827), (4095, 0))]
+        before, after = self.simulate([]).picture, self.simulate(finger).picture
+        y, x = np.nonzero((after == RED) & (before != RED))
+        boxes = {(px // 4 * 4, py // 4 * 4) for px, py in zip(x.tolist(), y.tolist())}
+        self.assertEqual(boxes, {(40, 40), (440, 280), (476, 316)})
+        with_host = self.simulate([PING, chipsim.Request(touch=(596, 2870), timeout_ms=60)])
+        np.testing.assert_array_equal(with_host.picture, before)
+
+    def test_touch_values(self):
+        fingers = [(596, 2870), (3188, 827), (0, 4095), (4095, 0), (1, 2), None, (2048, 2047)]
+        for model in "pc", "uart":
+            result = self.simulate([chipsim.Request(frame(mh.CMD_TOUCH), touch=finger)
+                                    for finger in fingers], model)
+            for finger, got in zip(fingers, result.answers):
+                self.assertEqual(struct.unpack("<BHH", got.payload),
+                                 (1, *finger) if finger else (0, 0, 0))
+
+    def test_text(self):
+        letter = np.array([[c == "#" for c in row] for row in (
+            "####  ",
+            "#   # ",
+            "#   # ",
+            "####  ",
+            "# #   ",
+            "#  #  ",
+            "#   # ",
+            "      ")])
+        result = self.simulate([CLEAR, text(100, 40, 2, b"rR", 0x1234, 0x5678)])
+        expected = testpics.solid(0).copy()
+        expected[40:56, 100:124] = np.where(np.kron(np.tile(letter, 2), np.ones((2, 2))),
+                                            0x1234, 0x5678)
+        np.testing.assert_array_equal(result.picture, expected)
+        self.assertEqual(result.answers[1].payload, struct.pack("<H", 124))
+
+    def test_fill_is_not_slower(self):
+        # 43 to 44 ms on the display (docs/protocol.md, "Measurements")
+        self.assertLess(self.simulate([CLEAR]).answers[0].ms, 45)
+
+    def test_without_crystal(self):
+        # only the UART works then, from the RC oscillator
+        result = self.simulate([PING, fill(0, 0, 480, 320, 0x1234), PING], "uart", crystal=0)
+        self.assertPing(result.answers[0].raw, 0x20)
+        self.assertPing(result.answers[2].raw, 0x20)
+        np.testing.assert_array_equal(result.picture, 0x1234)
+
+    def test_bootloader_command(self):
+        for model in "pc", "uart":
+            result = self.simulate([frame(mh.CMD_BOOTLOADER), chipsim.Request(timeout_ms=5)], model)
+            self.assertEqual(result.answers[0].raw, answer(mh.CMD_BOOTLOADER))
+            self.assertEqual(result.reset_to, "LDROM")
+            # tells the bootloader to stay (BOOT_MAGIC_STAY in nuc120.h)
+            self.assertEqual(result.sram[0xFF8:0xFFC], struct.pack("<I", 0x4D454C42))
+
+    def test_usb_descriptors(self):
+        control = {request: bytes.fromhex(reply) for request, reply
+                   in self.simulate([PING]).control.items() if reply != "STALL"}
+        device = control["8006000100001200"]
+        self.assertEqual((len(device), struct.unpack_from("<HH", device, 8)), (18, (0x1209, 1)))
+        configuration = control["800600020000ff00"]
+        self.assertEqual(struct.unpack_from("<H", configuration, 2)[0], len(configuration))
+        # Linux sets the line coding and reads it back
+        self.assertEqual(control["a121000000000700"], struct.pack("<IBBB", 1000000, 0, 0, 8))
+
+
+class LinkTest(FirmwareTest):
+    """What can go wrong between the computer and the display."""
+
+    def test_repeated_usb_packets(self):
+        """A computer that misses an ACK sends its packet again. Taken for a new
+        one it would shift the rest of the frame."""
+        requests = [request for request, _ in chipsim.bridge_frames([testpics.page(0)])[0]
+                    + chipsim.bridge_frames([testpics.noise(1)], "raw")[0]]
+        result = self.simulate(requests, repeat=5)
+        self.assertEqual([got.raw for got in result.answers], [answer(r[1]) for r in requests])
+        np.testing.assert_array_equal(result.picture, testpics.noise(1))
+
+    def test_nobody_reads_the_answers(self):
+        """The display gives up an answer after 100 ms and goes on."""
+        requests = [chipsim.Request(PING, timeout_ms=1),
+                    chipsim.Request(fill(0, 0, 480, 320, RED), timeout_ms=300)]
+        result = self.simulate(requests, fetch=5e6)     # the first one would be read after 5 s
+        self.assertEqual([got.raw for got in result.answers], [b"", b""])
+        np.testing.assert_array_equal(result.picture, RED)
+
+    def test_overflow_is_reported(self):
+        """All other tests rely on this flag of PING. The UART has no flow
+        control: what comes during a FILL has to fit into 1 KB, and even the
+        fastest FILL of the whole screen takes longer than 1024 bytes."""
+        requests = [CLEAR + bytes(5000), PING, PING]
+        first, *pings = self.simulate(requests, "uart").answers
+        self.assertEqual(first.raw, answer(mh.CMD_FILL))
+        for got, flags in zip(pings, (0x23, 0x21)):     # reported once
+            self.assertPing(got.raw, flags)
+        first, *pings = self.simulate(requests).answers
+        self.assertEqual(first.raw, answer(mh.CMD_FILL))
+        for got in pings:                               # USB makes the computer wait
+            self.assertPing(got.raw, 0x29)
+
+
+def random_rect(random):
+    """Anything, around the edges of the screen, or one that fits."""
+    kind = random.randint(3)
+    if kind == 0:
+        return rect(*random.randint(0, 65536, 4))
+    if kind == 1:
+        return rect(*random.choice([0, 1, 319, 320, 479, 480, 481, 65535], 4))
+    return rect(*random.randint(0, 250, 2), *random.randint(1, 40, 2))
+
+
+def bad_frame(random):
+    """A frame with something wrong; by chance a few of them are right."""
+    blits = [mh.CMD_BLIT, mh.CMD_BLIT_RLE, mh.CMD_BLIT_PAL]
+    kind = random.randint(8)
+    if kind == 0:
+        return frame(random.randint(0x40, 0x100), random.bytes(random.randint(80)))
+    if kind == 1:
+        return frame(mh.CMD_BLIT_PAL, random_rect(random) + random.bytes(random.randint(1, 400)))
+    if kind == 2:                       # often a wrong length
+        cmd = random.choice([mh.CMD_FILL, mh.CMD_TOUCH, mh.CMD_TEXT])
+        return frame(cmd, random.bytes(random.randint(70)))
+    if kind == 3:                       # text anywhere
+        x, y, scale = random.randint(600), random.randint(600), random.randint(12)
+        return text(x, y, scale, random.bytes(random.randint(60)))
+    data = frame(random.choice(blits), random_rect(random) + random.bytes(random.randint(1, 600)))
+    if kind == 4:                       # a wrong bit
+        data = bytearray(data)
+        data[random.randint(4, len(data))] ^= 1 << random.randint(8)
+    if kind == 5:                       # the host stops in the middle
+        data = data[:random.randint(1, len(data))]
+    return bytes(data)
+
+
+class BadFrameTest(FirmwareTest):
+    def test_random_bad_frames(self):
+        """After each bad frame the next command works, at the end a picture."""
+        pattern = ms.test_pattern()
+        good = [request for request, _ in chipsim.bridge_frames([pattern])[0]]
+        jobs = {}
+        for seed, model in enumerate(("pc", "uart", "pi", "pc", "uart", "pc")):
+            random = np.random.RandomState(seed)
+            # When the rest of a frame is missing, the firmware drops it after
+            # 100 to 300 ms, see KNOWN_DIFFERENCES.
+            requests = [chipsim.Request(data, timeout_ms=350) for _ in range(60)
+                        for data in (bad_frame(random), PING)]
+            jobs[seed, model] = ((IMAGE, requests + good, model), {})
+        for name, result in chipsim.run_all(jobs).items():
+            with self.subTest(name):
+                self.assertSound(result, text_outside=True)
+                requests = jobs[name][0][1]
+                for n in range(0, 120, 2):
+                    self.check_answer(requests[n].data, result.answers[n])
+                    self.assertPing(result.answers[n + 1].raw, 0x21 if name[1] == "uart" else 0x29)
+                np.testing.assert_array_equal(result.picture, pattern)
+
+    def check_answer(self, request, got):
+        """Every whole frame gets exactly one answer."""
+        if len(request) > 4 and len(request) == 5 + struct.unpack_from("<H", request, 2)[0]:
+            self.assertIn(got.status, (0, 1, 2, 3), describe(request))
+            self.assertEqual(got.raw, answer(request[1], got.status, got.payload))
+        if got.bad_windows:                     # only TEXT gets this far, see assertSound()
+            y, scale = struct.unpack_from("<HB", request, 6)
+            self.assertTrue(scale == 0 or y + 8 * scale > mh.HEIGHT, describe(request))
+
+
+def runs(*pairs):
+    """Data of BLIT_RLE: (count, colour), ..."""
+    return b"".join(struct.pack("<BH", count - 1, color) for count, color in pairs)
+
+
+def codes(colors, *data):
+    """Data of BLIT_PAL: a palette and the codes as numbers."""
+    return bytes([len(colors)]) + struct.pack("<%dH" % len(colors), *colors) + bytes(data)
+
+
+def conformance_cases():
+    """{name: frames}: what the documentation allows, and what it does not"""
+    blit, rle, pal = mh.CMD_BLIT, mh.CMD_BLIT_RLE, mh.CMD_BLIT_PAL
+    box = rect(30, 30, 10, 10)                          # 100 pixels
+    outside = rect(479, 30, 2, 2)
+    pixels = bytes(range(200))
+    cases = {
+        "FILL everything": [fill(0, 0, 480, 320, 0x1234)],
+        "FILL last pixel": [fill(479, 319, 1, 1, WHITE)],
+        "BLIT": [frame(blit, box + pixels)],
+        "BLIT without pixels": [frame(blit, box)],
+        "BLIT half a pixel missing": [frame(blit, box + pixels[:-1])],
+        "BLIT one pixel missing": [frame(blit, box + pixels[:-2])],
+        "BLIT too many pixels": [frame(blit, box + pixels + b"12")],
+        "BLIT outside": [frame(blit, outside + pixels[:8])],
+        "BLIT outside without pixels": [frame(blit, outside)],
+        "BLIT no width": [frame(blit, rect(1, 1, 0, 5) + pixels[:10])],
+        "BLIT half a rectangle": [frame(blit, box[:7])],
+        "RLE": [frame(rle, box + runs((60, 5), (1, 6), (39, 7)))],
+        "RLE longest run": [frame(rle, rect(0, 0, 256, 1) + runs((256, 5)))],
+        "RLE without runs": [frame(rle, box)],
+        "RLE too few pixels": [frame(rle, box + runs((60, 5), (39, 7)))],
+        "RLE too many pixels": [frame(rle, box + runs((60, 5), (41, 7)))],
+        "RLE part of a run": [frame(rle, box + runs((60, 5), (40, 7)) + b"12")],
+        "RLE outside": [frame(rle, outside + runs((4, 5)))],
+        "RLE half a rectangle": [frame(rle, box[:5])],
+        "PAL": [frame(pal, box + codes([1, 2, 3], 0, 0x89, 1, 2, 0xFF, 0x34, 0x12, 0xC0, 85))],
+        "PAL starts with a repeat": [frame(pal, box + codes([1, 2, 3], 0xC0, 99))],
+        "PAL longest repeat": [frame(pal, rect(0, 0, 480, 18)
+                                     + codes([9], 0, 0xDF, 0xFF, 0xC1, 0xBE))],
+        "PAL no colours": [frame(pal, box + codes([], 0xFF, 1, 2, 0xC0, 98))],
+        "PAL 128 colours": [frame(pal, box + codes(range(128), 127, 0xC0, 98))],
+        "PAL 129 colours": [frame(pal, box + codes(range(129), 0, 0xC0, 98))],
+        "PAL part of the palette": [frame(pal, box + b"\x05\1\2\3")],
+        "PAL no such colour": [frame(pal, box + codes([1, 2, 3], 0, 3, 0xC0, 97))],
+        "PAL code E0": [frame(pal, box + codes([1, 2, 3], 0, 0xE0, 0xC0, 97))],
+        "PAL code FE": [frame(pal, box + codes([1, 2, 3], 0, 0xC0, 98, 0xFE))],
+        "PAL half a colour": [frame(pal, box + codes([1, 2, 3], 0, 0xC0, 97, 0xFF, 1))],
+        "PAL half a repeat": [frame(pal, box + codes([1, 2, 3], 0, 0xC0))],
+        "PAL no codes": [frame(pal, box + codes([1, 2, 3]))],
+        "PAL too few pixels": [frame(pal, box + codes([1, 2, 3], 0, 0xC0, 97))],
+        "PAL too many pixels": [frame(pal, box + codes([1, 2, 3], 0, 0xC0, 99))],
+        "PAL no palette size": [frame(pal, box)],
+        # the CRC of this frame is A5, like the first byte of the next one
+        "PAL no palette size, CRC A5": [frame(pal, rect(30, 138, 10, 10)), PING],
+        "PAL outside": [frame(pal, outside + codes([1], 0, 0x82))],
+        "PAL half a rectangle": [frame(pal, box[:7])],
+        "TOUCH": [frame(mh.CMD_TOUCH)],
+        "RAW": [frame(mh.CMD_RAW, b"\x36\x28")],
+        "BEEP": [frame(mh.CMD_BEEP, struct.pack("<2H", 1, 5000))],
+        "BEEP 0": [frame(mh.CMD_BEEP, struct.pack("<2H", 0, 0))],
+        "TEXT": [text(10, 50, 2, b"Hello 12")],
+        "TEXT longest": [text(0, 50, 1, b"A" * 51)],
+        "TEXT too long": [text(0, 50, 1, b"A" * 52)],
+        "TEXT without letters": [text(10, 50, 2, b"")],
+        "TEXT scale 0": [text(10, 50, 0, b"AB")],
+        "TEXT over the right edge": [text(470, 50, 1, b"AB")],
+        "TEXT right of the screen": [text(500, 50, 2, b"AB")],
+        "TEXT at 65535": [text(65535, 50, 2, b"AB")],
+        "TEXT at the bottom": [text(10, 312, 1, b"AB")],
+        "TEXT one line too low": [text(10, 313, 1, b"AB")],
+        "TEXT with a 0 byte": [text(10, 50, 1, b"A\0B")],
+        "TEXT not ASCII": [text(10, 50, 1, b"A\xe9B")],
+        "garbage before a frame": [b"\x00\x11\x5a\xff" + PING],
+        "sync byte before a frame": [b"\xa5" + PING, PING],
+    }
+    for x, y, w, h in ((0, 0, 0, 5), (0, 0, 5, 0), (471, 0, 10, 5), (0, 316, 5, 5), (480, 0, 1, 1),
+                       (0, 320, 1, 1), (65535, 0, 1, 1), (1, 0, 65535, 1), (0, 1, 1, 65535)):
+        cases["FILL x=%d y=%d w=%d h=%d" % (x, y, w, h)] = [fill(x, y, w, h, 1)]
+    # payload sizes that are wrong, at the size of a USB packet, or too long
+    sizes = {mh.CMD_PING: (0, 5, 58, 59, 60, 64, 65), mh.CMD_FILL: (0, 9, 11, 65),
+             mh.CMD_TOUCH: (3, 65), mh.CMD_RAW: (0, 64, 65), mh.CMD_BEEP: (0, 3, 5, 65),
+             mh.CMD_TEXT: (0, 8, 65), 0x0B: (64, 65, 1000)}
+    for cmd, lengths in sizes.items():
+        for length in lengths:
+            cases["%s with %d bytes" % (NAMES.get(cmd, "unknown"), length)] \
+                = [frame(cmd, bytes(length))]
+    for cmd in 0x00, 0x0B, mh.CMD_ERASE, mh.CMD_WRITE, mh.CMD_READ, mh.CMD_RUN, 0x7F, 0xA5, 0xFF:
+        cases["command %02X" % cmd] = [frame(cmd)]
+    # the same with a wrong CRC, which comes first
+    for name in ("FILL everything", "BLIT", "BLIT one pixel missing", "BLIT outside",
+                 "BLIT half a rectangle", "RLE", "RLE too many pixels", "PAL", "PAL 129 colours",
+                 "PAL code E0", "PAL no palette size", "PAL too many pixels", "TOUCH", "RAW",
+                 "BEEP", "TEXT", "PING with 0 bytes", "FILL with 9 bytes", "FILL with 65 bytes",
+                 "command 0B", "unknown with 65 bytes"):
+        request, = cases[name]
+        cases["wrong CRC: " + name] = [request[:-1] + bytes([request[-1] ^ 1])]
+    cases["wrong CRC: BOOTLOADER"] = [frame(mh.CMD_BOOTLOADER, crc_error=1)]
+    # the host stops in the middle of a frame and starts again 150 ms later
+    for name, lengths in (("PING with 0 bytes", (1, 2, 4)), ("FILL everything", (3, 9, 14)),
+                          ("BLIT", (4, 11, 12, 13, 212)), ("BLIT outside", (12, 18)),
+                          ("BLIT half a rectangle", (8,)), ("RLE", (12, 13, 14, 21)),
+                          ("PAL", (12, 13, 14, 19, 24, 25, 30)), ("unknown with 65 bytes", (40,))):
+        for length in lengths:
+            cases["%s, only %d bytes" % (name, length)] = [cases[name][0][:length], PING]
+    return cases
+
+
+# The cases in which the firmware and tools/mel007_sim.py do not agree today:
+# why, what the firmware answers (command, status and payload in hex, without
+# the payload of PING) and the CRC of the picture after that. Whoever makes
+# them agree has to remove the entry here.
+_BLACK = chipsim.picture_crc(testpics.solid(0))
+_LONG = "the firmware takes at most 64 bytes with this command and says status 3"
+_SLOW = ("docs/protocol.md: a frame is dropped when no byte comes for 100 ms. The firmware "
+         "waits that long for each byte of a pixel or a run, 200 or 300 ms in all, and "
+         "takes the PING for the missing bytes")
+_CUT = ("docs/protocol.md: no answer to a frame that is dropped. The firmware says "
+        "status 1 if it did not want the pixels anyway")
+_CLIP = ("the firmware leaves out letters that do not fit into the line and says how far it "
+         "came, the model counts them all")
+_NO_PALETTE = ("a firmware bug: it says status 3 without reading the CRC. If that is A5, it "
+               "takes it for the start of the next frame, and the PING gets lost")
+KNOWN_DIFFERENCES = {
+    "PING with 65 bytes": (_LONG, ["01 03"], _BLACK),
+    "TOUCH with 65 bytes": (_LONG, ["05 03"], _BLACK),
+    "RAW with 65 bytes": (_LONG, ["06 03"], _BLACK),
+    "unknown with 65 bytes": (_LONG, ["0b 03"], _BLACK),
+    "unknown with 1000 bytes": (_LONG, ["0b 03"], _BLACK),
+    "wrong CRC: FILL with 65 bytes": (_LONG + ", even if the CRC is wrong", ["02 03"], _BLACK),
+    "wrong CRC: unknown with 65 bytes": (_LONG + ", even if the CRC is wrong", ["0b 03"], _BLACK),
+    "BLIT, only 12 bytes": (_SLOW, ["", ""], _BLACK),
+    "RLE, only 12 bytes": (_SLOW, ["", ""], _BLACK),
+    "RLE, only 13 bytes": (_SLOW, ["", ""], _BLACK),
+    "PAL, only 13 bytes": (_SLOW, ["", ""], _BLACK),
+    "PAL, only 24 bytes": (_SLOW, ["", ""], 0x2E43D2A2),
+    "BLIT outside, only 12 bytes": (_CUT, ["03 01", "01 00"], _BLACK),
+    "BLIT outside, only 18 bytes": (_CUT, ["03 01", "01 00"], _BLACK),
+    "BLIT half a rectangle, only 8 bytes": (_CUT, ["03 01", "01 00"], _BLACK),
+    "PAL no palette size, CRC A5": (_NO_PALETTE, ["0a 03", "a5 01"], _BLACK),
+    "wrong CRC: PAL no palette size": (_NO_PALETTE, ["0a 03"], _BLACK),
+    "RLE too many pixels": ("both say status 0; on the panel the rest starts again at the top "
+                            "of the rectangle, the model drops it", ["04 00"], 0x8FB19D6F),
+    "TEXT over the right edge": (_CLIP, ["08 00 dc 01"], 0xAB991D84),
+    "TEXT right of the screen": (_CLIP, ["08 00 f4 01"], _BLACK),
+    "TEXT at 65535": (_CLIP + " and raises struct.error", ["08 00 ff ff"], _BLACK),
+    "TEXT with a 0 byte": ("the firmware only takes the text before it", ["08 00 10 00"],
+                           0x7C6A820B),
+    "TEXT not ASCII": ("the firmware shows a question mark, the model raises UnicodeDecodeError",
+                       ["08 00 1c 00"], 0x02B8AF44),
+}
+# In these it opens a window on the panel that does not lie on the panel. What
+# the controller of a real one does with that is unknown.
+KNOWN_BAD_WINDOWS = {"TEXT scale 0", "TEXT one line too low"}
+
+
+class ConformanceTest(FirmwareTest):
+    """All other tests talk to tools/mel007_sim.py. It has to behave like the
+    firmware: same status, same payload, same picture."""
+    DRAW = (mh.CMD_FILL, mh.CMD_BLIT, mh.CMD_BLIT_RLE, mh.CMD_BLIT_PAL)     # both draw these
+
+    def test_same_answers(self):
+        cases = {name: [CLEAR] + frames for name, frames in conformance_cases().items()}
+        requests = [chipsim.Request(request, timeout_ms=150)
+                    for request in [PING] + sum(cases.values(), [])]
+        results = chipsim.run_all({link: ((IMAGE, requests, link), {}) for link in ("pc", "uart")})
+        for link, result in results.items():
+            with self.subTest(link):
+                self.assertSound(result, text_outside=True)
+                version, *answers = result.answers
+                model = Mel007Sim(fw_name=version.payload[:-2].decode(), usb=link != "uart", pal=True)
+                self.check(cases, iter(answers), model)
+
+    def check(self, cases, answers, model):
+        known, new, bad_windows = {}, {}, set()
+        for name, frames in cases.items():
+            got = [next(answers) for _ in frames]
+            difference = self.difference(frames, got, model)
+            if difference and name in KNOWN_DIFFERENCES:
+                known[name] = [[self.in_hex(one) for one in got[1:]], got[-1].picture_crc]
+            elif difference:
+                new[name] = difference
+            if any(one.bad_windows for one in got):
+                bad_windows.add(name)
+        self.assertEqual(new, {})
+        self.assertEqual(KNOWN_DIFFERENCES.keys() - known.keys(), set(),
+                         "the same now, take them out of KNOWN_DIFFERENCES")
+        self.assertEqual(known, {name: today for name, (_, *today) in KNOWN_DIFFERENCES.items()},
+                         "the firmware does something else now, but still not what the model does")
+        self.assertEqual(bad_windows, KNOWN_BAD_WINDOWS)
+
+    def difference(self, frames, got, model):
+        """How the firmware and the model differ, or None."""
+        wanted = [self.ask(model, request) for request in frames]
+        if [one.raw for one in got] != wanted:
+            return "firmware %s, model %s" % ([one.raw.hex(" ") for one in got[1:]],
+                                              [one.hex(" ") for one in wanted[1:]])
+        if frames[-1][1] in self.DRAW and got[-1].status == 0 \
+                and got[-1].picture_crc != chipsim.picture_crc(model.fb):
+            return "another picture"
+        return None
+
+    @staticmethod
+    def in_hex(got):
+        if not got.ok:
+            return got.raw.hex(" ")
+        payload = b"" if got.command == mh.CMD_PING else got.payload
+        return (bytes([got.command, got.status]) + payload).hex(" ")
+
+    @staticmethod
+    def ask(model, request):
+        """The answer of the model. It has no clock, so what is left of an
+        unfinished frame is dropped here."""
+        try:
+            model.write(request)
+        except (UnicodeDecodeError, struct.error) as error:
+            return type(error).__name__.encode()
+        finally:
+            model.inbuf.clear()
+        return model.read(1000)
+
+
+class BootloaderTest(unittest.TestCase):
+    """The bootloader is the way back when a firmware does not work, on a
+    board that is hard to reach. So it must not change by accident: it shares
+    clock.c, startup.c, panel.c, usb_cdc.c and the headers with the firmware."""
+    COMPILER = "15.2.1"
+    IMAGES = {
+        "boot": ("BOOT_SRC", "c811ef4c0f5e6bef15543f62e27cce0972e35e12601e1100733a62f3a7558604"),
+        "boot_usb": ("BOOT_USB_SRC",
+                     "dbc186159943892cd9c096866862546d9bc01dd89b5dda2820c251ba625b9272"),
+    }
+
+    def test_unchanged(self):
+        for name, (variable, digest) in self.IMAGES.items():
+            with self.subTest(name):
+                image = os.path.join(os.path.dirname(IMAGE), name + ".bin")
+                check_image(image, variable, "boot.ld")
+                compiler = self.compiler_of(elf_of(image))
+                if not compiler:
+                    unavailable("%s does not say which compiler built it: no debug information"
+                                % elf_of(image))
+                if compiler != self.COMPILER:
+                    unavailable("%s was built with GCC %s, its hash is known for GCC %s"
+                                % (image, compiler, self.COMPILER))
+                with open(image, "rb") as f:
+                    self.assertEqual(
+                        hashlib.sha256(f.read()).hexdigest(), digest,
+                        "%s.bin is no longer the bootloader that is on the displays. If a "
+                        "change in shared code did this, undo it or keep it out of the "
+                        "bootloader. Only if the bootloader is meant to change: test it on a "
+                        "display with a debug probe at hand, then put the new hash here." % name)
+
+    @staticmethod
+    def compiler_of(elf):
+        """The version of GCC, from the debug information: the linker scripts
+        leave out the section .comment."""
+        producer = re.search(rb"GNU (?:C\d*|GIMPLE) (\d+\.\d+\.\d+)",     # GIMPLE: with -flto
+                             chipsim.Elf(elf).section(".debug_str"))
+        return producer.group(1).decode() if producer else None
+
+
+if __name__ == "__main__":
+    unittest.main()

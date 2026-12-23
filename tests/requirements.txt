@@ -1,0 +1,9 @@
+# Python packages for the tests and the CI (Python 3.13):
+#   python -m pip install -r tests/requirements.txt
+# numpy, pyserial, python-xlib and six are the versions of Debian 13, with
+# which the bridge runs on a Raspberry Pi.
+numpy==2.2.4
+pyserial==3.5
+python-xlib==0.33
+six==1.17.0             # for python-xlib
+ruff==0.17.8            # python -m ruff check

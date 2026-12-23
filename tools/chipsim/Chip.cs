@@ -1,0 +1,334 @@
+/* The chip as a whole: memory map, time, timers, reset.
+ *
+ * This file may be distributed under the terms of the GNU GPLv3 license.
+ */
+using System;
+using System.Collections.Generic;
+
+namespace ChipSim
+{
+
+/* Ends the run; the message goes into the report together with the PC. */
+abstract class ChipError : Exception
+{
+    protected ChipError(string message) : base(message) { }
+}
+
+/* What the Cortex-M0 itself answers with a HardFault. */
+class HardFault : ChipError
+{
+    public HardFault(string message) : base("HardFault: " + message) { }
+}
+
+/* Something that cannot work on the chip, or that this model does not know. */
+class ModelError : ChipError
+{
+    public ModelError(string message) : base(message) { }
+}
+
+/* Calls Fire once when its time has come; the argument is the exact cycle it
+ * was due, which lets periodic users go on without drift. */
+class Timer
+{
+    public const long Off = long.MaxValue;
+    public long Due = Off;
+    public readonly Action<long> Fire;
+    public readonly bool CountsCycles;      // follows the CPU clock, not real time
+
+    public Timer(Action<long> fire, bool countsCycles)
+    {
+        Fire = fire;
+        CountsCycles = countsCycles;
+    }
+}
+
+class Chip
+{
+    public const uint FlashSize = 0x8000;
+    public const uint SramBase = 0x20000000, SramSize = 0x1000;
+    const uint GpioBase = 0x50004000, GpioSize = 0x4000;
+
+    public readonly Options Options;
+    public readonly Cpu Cpu;
+    public readonly CoreUnit Core;
+    public readonly SystemUnit Sys;
+    public readonly GpioUnit Gpio;
+    public readonly FlashUnit Fmc;
+    public readonly AdcUnit Adc;
+    public readonly UartUnit Uart;
+    public readonly UsbUnit Usb;
+    public readonly Board Board;
+    public readonly Host Host;
+
+    public string Error;                    // why the run ended early, else null
+    public string ResetTo;                  // set when the firmware reset the chip
+    public readonly List<string> IgnoredWrites = new List<string>();
+
+    readonly uint[] flash = new uint[FlashSize / 4];
+    readonly uint[] sram = new uint[SramSize / 4];
+    readonly Dictionary<uint, Unit> units = new Dictionary<uint, Unit>();
+    readonly List<Timer> timers = new List<Timer>();
+    readonly int ramWait, gpioWait, apbWait, dataWait;
+    long nextEvent = Timer.Off;
+    bool stopped;
+
+    public Chip(Options options, byte[] image, List<Request> requests)
+    {
+        if (image.Length > FlashSize)
+            throw new ArgumentException("the image is larger than the flash");
+        Options = options;
+        ramWait = options.RamWait;
+        gpioWait = options.GpioWait;
+        apbWait = options.ApbWait;
+        dataWait = options.DataWait;
+        for (uint i = 0; i < FlashSize; i++)        // erased flash reads 0xFF
+            flash[i / 4] |= (i < image.Length ? image[i] : 0xFFu) << (int)(i % 4 * 8);
+
+        Cpu = new Cpu(this);
+        Add(Core = new CoreUnit(this));
+        Add(Sys = new SystemUnit(this));
+        Add(Gpio = new GpioUnit(this));
+        Add(Fmc = new FlashUnit(this));
+        Add(Adc = new AdcUnit(this));
+        Add(Uart = new UartUnit(this));
+        Add(Usb = new UsbUnit(this));
+        Add(new MissingUnit(this, "the watchdog", 0x40004000));
+        Add(new MissingUnit(this, "timer 0/1", 0x40010000));
+        Add(new MissingUnit(this, "the PWM", 0x40040000));
+        Add(new MissingUnit(this, "timer 2/3", 0x40110000));
+        Board = new Board(this);
+        Host = options.Uart ? (Host)new UartHost(this, requests) : new UsbHost(this, requests);
+
+        Timer limit = NewTimer(TimeIsUp, false);
+        PowerOn();
+        Start(limit, Cycles(options.LimitMs * 1000));
+    }
+
+    void Add(Unit unit)
+    {
+        units[unit.Base >> 12] = unit;
+    }
+
+    /* ---- reset ---- */
+
+    void PowerOn()
+    {
+        /* The SRAM comes up with anything but zeros. */
+        uint noise = 2463534242u + (uint)Options.Seed * 7919u;
+        for (int i = 0; i < sram.Length; i++) {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            sram[i] = noise;
+        }
+        Reset();
+    }
+
+    void Reset()
+    {
+        foreach (Unit unit in units.Values)
+            unit.Reset();
+        Cpu.Reset();
+    }
+
+    /* The firmware asked for a reset: the run ends here, the report says
+     * whether the bootloader or the firmware would start. */
+    public void SystemReset()
+    {
+        ResetTo = Fmc.BootsLdrom ? "LDROM" : "APROM";
+        Stop();
+    }
+
+    public void Stop()
+    {
+        stopped = true;
+    }
+
+    public void Run()
+    {
+        try {
+            while (!stopped) {
+                if (Now >= nextEvent)
+                    RunTimers();
+                Cpu.Step();
+            }
+        } catch (ChipError error) {
+            Error = error.Message + " (PC 0x" + Cpu.Address.ToString("x4") + ")";
+        }
+    }
+
+    /* ---- time ----
+     * Counted in CPU cycles, because everything the firmware does is; real
+     * time is derived from it and stays right when the clock changes. */
+
+    public long Now;
+    double hertz = SystemUnit.InternalClock;
+    long switchedAt;                        // last change of the clock ...
+    double switchedAtMicros;                // ... and its time
+
+    public double Micros(long time)
+    {
+        return switchedAtMicros + (time - switchedAt) * 1e6 / hertz;
+    }
+
+    public long Cycles(double micros)
+    {
+        return (long)Math.Round(micros * hertz / 1e6);
+    }
+
+    public void SetClock(double newHertz)
+    {
+        double before = hertz;
+        if (newHertz == before)
+            return;
+        switchedAtMicros = Micros(Now);
+        switchedAt = Now;
+        hertz = newHertz;
+        foreach (Timer timer in timers)
+            if (timer.Due != Timer.Off && !timer.CountsCycles)
+                timer.Due = Now + (long)((timer.Due - Now) * newHertz / before);
+        FindNextEvent();
+    }
+
+    public Timer NewTimer(Action<long> fire, bool countsCycles)
+    {
+        Timer timer = new Timer(fire, countsCycles);
+        timers.Add(timer);
+        return timer;
+    }
+
+    public void Start(Timer timer, long due)
+    {
+        timer.Due = due;
+        if (due < nextEvent)
+            nextEvent = due;
+    }
+
+    void RunTimers()
+    {
+        foreach (Timer timer in timers) {
+            long due = timer.Due;
+            if (due > Now)
+                continue;
+            timer.Due = Timer.Off;
+            timer.Fire(due);
+        }
+        FindNextEvent();
+    }
+
+    void FindNextEvent()
+    {
+        nextEvent = Timer.Off;
+        foreach (Timer timer in timers)
+            nextEvent = Math.Min(nextEvent, timer.Due);
+    }
+
+    void TimeIsUp(long due)
+    {
+        throw new ModelError("still running after " + Options.LimitMs + " ms of simulated time");
+    }
+
+    /* ---- memory map ---- */
+
+    public uint Read(uint address, int size)
+    {
+        if ((address & (uint)(size - 1)) != 0)
+            throw new HardFault("unaligned read of " + size + " bytes at " + Hex(address));
+        uint word;
+        if (address - SramBase < SramSize) {
+            Now += ramWait;
+            word = sram[(address - SramBase) >> 2];
+        } else if (address < FlashSize) {
+            Now += dataWait;
+            word = flash[address >> 2];
+        } else
+            return ReadUnit(address, size);
+        if (size == 4)
+            return word;
+        word >>= (int)(address & 3) * 8;
+        return size == 2 ? word & 0xFFFF : word & 0xFF;
+    }
+
+    public void Write(uint address, uint value, int size)
+    {
+        if ((address & (uint)(size - 1)) != 0)
+            throw new HardFault("unaligned write of " + size + " bytes at " + Hex(address));
+        Sys.OtherWrite(address);
+        if (address - SramBase < SramSize) {
+            Now += ramWait;
+            uint index = (address - SramBase) >> 2;
+            if (size == 4)
+                sram[index] = value;
+            else {
+                int shift = (int)(address & 3) * 8;
+                uint mask = (size == 2 ? 0xFFFFu : 0xFFu) << shift;
+                sram[index] = (sram[index] & ~mask) | (value << shift & mask);
+            }
+        } else if (address - GpioBase < GpioSize && size == 4) {
+            Now += gpioWait;                /* the pixels: no detour through Find() */
+            Gpio.Write(address - GpioBase, value);
+        } else
+            WriteUnit(address, value, size);
+    }
+
+    public byte[] SramContent()
+    {
+        byte[] bytes = new byte[SramSize];
+        Buffer.BlockCopy(sram, 0, bytes, 0, bytes.Length);
+        return bytes;
+    }
+
+    /* The flash without the time it takes, for the instruction decoder. */
+    public uint FlashHalfword(uint address)
+    {
+        return flash[address >> 2] >> (int)(address & 2) * 8 & 0xFFFF;
+    }
+
+    public uint Vector(int number)
+    {
+        return flash[number];
+    }
+
+    uint ReadUnit(uint address, int size)
+    {
+        Unit unit = Find(address, "read from ");
+        if (size == 1)
+            return unit.ReadByte(address - unit.Base);
+        if (size == 2)
+            throw unit.WrongSize(address - unit.Base);
+        return unit.Read(address - unit.Base);
+    }
+
+    void WriteUnit(uint address, uint value, int size)
+    {
+        if (address < FlashSize)
+            throw new HardFault("write to the flash at " + Hex(address));
+        Unit unit = Find(address, "write to ");
+        if (size == 1)
+            unit.WriteByte(address - unit.Base, value & 0xFF);
+        else if (size == 2)
+            throw unit.WrongSize(address - unit.Base);
+        else
+            unit.Write(address - unit.Base, value);
+    }
+
+    Unit Find(uint address, string action)
+    {
+        Unit unit;
+        if (!units.TryGetValue(address >> 12, out unit))
+            throw new HardFault(action + Hex(address) + ", where nothing is");
+        if (address >> 28 == 4)
+            Now += apbWait;
+        else if (unit == Gpio)
+            Now += gpioWait;
+        unit.CheckRunning();
+        return unit;
+    }
+
+    public static string Hex(uint value)
+    {
+        return "0x" + value.ToString("x8");
+    }
+}
+
+}

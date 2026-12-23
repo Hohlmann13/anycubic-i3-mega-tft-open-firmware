@@ -1,0 +1,378 @@
+# Tests of the chip simulator itself (tools/chipsim) with tiny hand-made
+# programs: it has to calculate like a Cortex-M0, and it has to stop at
+# everything the real chip would not do. The firmware runs in it in
+# test_firmware.py.
+import itertools
+import os
+import struct
+import sys
+import unittest
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools", "chipsim"))
+
+import chipsim  # noqa: E402
+
+SRAM, SRAM_END = 0x20000000, 0x20001000
+CODE = 0xC0                         # the program starts after the vectors
+STOP = [0xDE00]                     # an undefined instruction ends the run
+FOREVER = [0xE7FE]
+
+
+def setUpModule():
+    if not chipsim.find_compiler():
+        reason = "no C# compiler for the chip simulator"
+        if os.environ.get("MEL007_REQUIRE_FW") == "1":
+            raise RuntimeError(reason)
+        raise unittest.SkipTest(reason)
+
+
+def run(code, table=b"", timing="no waits", vectors=None, requests=(), **options):
+    """Runs halfwords of Thumb code from the reset on. table comes after it;
+    vectors are {number: index of the first halfword of a handler}."""
+    addresses = [SRAM_END, CODE | 1] + [0] * 46
+    for number, index in (vectors or {}).items():
+        addresses[number] = CODE + 2 * index | 1
+    image = struct.pack("<48I", *addresses) + struct.pack("<%dH" % len(code), *code) + table
+    return chipsim.run(image, requests, timing=timing, **options)
+
+
+def logged(result, count):
+    """The first words in the SRAM."""
+    return list(struct.unpack_from("<%dI" % count, result.sram))
+
+
+def halves(word):
+    return [word & 0xFFFF, word >> 16]
+
+
+def load(register, value):          # ldr rX; b over the word
+    return [0x4800 | register << 8, 0xE001] + halves(value)
+
+
+def write(address, value):          # ldr r0; ldr r1; str r1, [r0]; b over the two words
+    return [0x4801, 0x4902, 0x6001, 0xE003] + halves(address) + halves(value)
+
+
+def read(address, load=0x6800):     # ldr r0; ldr r0, [r0]; nop; b over the word
+    return [0x4801, load, 0xBF00, 0xE001] + halves(address)
+
+
+UNLOCK = sum((write(0x50000100, key) for key in (0x59, 0x16, 0x88)), [])
+CLKSEL0 = 0x50000210
+
+
+class StrictnessTest(unittest.TestCase):
+    def assertStops(self, code, message, **options):
+        error = run(code, **options).error
+        self.assertRegex(error or "no error", message + r".*\(PC 0x[0-9a-f]+\)$")
+
+    def test_memory_map(self):
+        self.assertStops(write(0, 1), "HardFault: write to the flash at 0x00000000")
+        self.assertStops(write(SRAM_END, 1), "HardFault: write to 0x20001000, where nothing is")
+        self.assertStops(read(SRAM_END), "HardFault: read from 0x20001000, where nothing is")
+        self.assertStops(read(0x8000), "HardFault: read from 0x00008000, where nothing is")
+        self.assertStops(read(0x40020000), "HardFault: read from 0x40020000, where nothing is")
+
+    def test_alignment(self):
+        self.assertStops(read(SRAM + 2), "HardFault: unaligned read of 4 bytes at 0x20000002")
+        self.assertStops(read(SRAM + 1, load=0x8800), "HardFault: unaligned read of 2 bytes")
+        self.assertStops([0x4800, 0xE001] + halves(SRAM + 1) + [0x8000],    # strh r0, [r0]
+                         "HardFault: unaligned write of 2 bytes at 0x20000001")
+
+    def test_code(self):
+        self.assertStops([0xDE00], "HardFault: instruction 0xde00 is undefined")
+        self.assertStops([0x20C0, 0x4700], "without the Thumb bit")         # movs r0; bx r0
+        self.assertStops([0x4800, 0x4700] + halves(0x10000001), "jump to 0x10000000")
+
+    def test_registers(self):
+        self.assertStops(read(0x40040000), "the PWM: register 0x40040000 is not modelled")
+        self.assertStops(read(0x50000FFC), "register 0x50000ffc is not modelled")
+        self.assertStops(read(0x50004008, load=0x7800), "access of the wrong size to GPIO")
+        self.assertStops(read(0x40150018), "UART1 is used without its clock")
+        self.assertStops(write(0x50004048, 0x7FFF) + write(0x50004048, 0xFFFF),
+                         "WR pulse before all panel pins are push-pull outputs")
+
+    def test_bits_that_are_not_modelled(self):
+        for address, value, bits in (
+                (0x50000220, 0x0008C22E, 0x00080000),       # PLL from the internal oscillator
+                (0x50000220, 0x0002C22E, 0x00020000),       # PLL bypassed
+                (0x5000000C, 0x08000002, 0x00000002),       # reset of USB and GPIO
+                (0x50000030, 0x00010001, 0x00010000),       # PA0: function and Schmitt trigger
+                (0x50000050, 0x00000800, 0x00000800)):      # external bus on the pins
+            self.assertStops(write(address, value),
+                             "bits 0x%08x of register 0x%08x are not modelled" % (bits, address))
+        self.assertStops(UNLOCK + write(0x50000200, 0x9C), "bits 0x00000080 of register 0x50000200")
+        usb_and_adc = write(0x50000208, 1 << 28 | 1 << 27)
+        self.assertStops(usb_and_adc + write(0x40060010, 0x7F0), "bits 0x00000020")  # wake-up
+        analog = usb_and_adc + write(0x50000030, 3) + write(0x400E0024, 1)
+        self.assertStops(analog + write(0x400E0020, 0x801) + write(0x400E0020, 1),
+                         "the ADC gets other settings during a conversion")
+        # the clock that the CPU runs from is switched off
+        self.assertStops(UNLOCK + write(0x50000200, 0x18), "the CPU gets its clock from source 7")
+
+    def test_write_protection(self):
+        locked = run(write(CLKSEL0, 0) + STOP)
+        self.assertEqual(len(locked.ignored_writes), 1)
+        self.assertRegex(locked.error, "0xde00")            # nothing changed, it went on
+        # another write between the keys: still locked
+        disturbed = UNLOCK[:16] + write(SRAM, 0) + UNLOCK[16:]
+        self.assertEqual(len(run(disturbed + write(CLKSEL0, 0) + STOP).ignored_writes), 1)
+        # unlocked: the CPU changes to the crystal, which nobody started
+        unlocked = run(UNLOCK + write(CLKSEL0, 0) + STOP)
+        self.assertEqual(unlocked.ignored_writes, [])
+        self.assertRegex(unlocked.error, "the CPU gets its clock from source 0")
+
+    def test_time_limit(self):
+        self.assertStops(FOREVER, "still running after 5 ms", limit_ms=5)
+
+    def test_sram_at_power_on(self):
+        first, second = run(STOP).sram, run(STOP, seed=2).sram
+        self.assertEqual(len(first), SRAM_END - SRAM)
+        self.assertNotEqual(first, second)
+        self.assertLess(first.count(0), 100)
+
+    def test_lowest_stack_pointer(self):
+        self.assertEqual(run(STOP).stack_low, SRAM_END)
+        push_and_pop = run([0xB5FF, 0xBCFF] + STOP)         # r0-r7 and lr
+        self.assertEqual(push_and_pop.stack_low, SRAM_END - 36)
+
+
+class UnitTest(unittest.TestCase):
+    """What the firmware does not need today and the next one may rely on."""
+
+    def test_pending_interrupts(self):
+        """An interrupt stays pending when the peripheral drops its request,
+        and comes again as long as the peripheral keeps it up."""
+        log = [0xC601]                          # stmia r6!, {r0}
+        log_pending = [0x6820] + log            # ldr r0, [r4]
+        log_calls = [0xC680]                    # stmia r6!, {r7}
+        wait = [0x6820, 0x2800, 0xD0FC]         # until an interrupt is pending
+        read_byte, clear = [0x682A], [0x6008]   # ldr r2, [r5]; str r0, [r1]
+        let_it_in = [0xB662, 0xBF00, 0xB672]    # cpsie i; nop; cpsid i
+        handler = [0x3701, 0x2F03, 0xD100, 0x6828, 0x4770]  # reads a byte at the third call
+
+        code = write(0x50000034, 0x30) + write(0x50000208, 1 << 17)         # UART1 on its pins
+        code += write(0x4015000C, 3) + write(0x40150024, 0x30000014)        # 8N1, 1 Mbaud
+        code += write(0x40150004, 1) + write(0xE000E100, 1 << 13)           # its interrupt
+        code += load(4, 0xE000E200) + load(1, 0xE000E280)                   # ISPR, ICPR
+        code += load(5, 0x40150000) + load(6, SRAM) + [0x2700, 0xB672]      # calls = 0; cpsid i
+        # the byte is gone before the handler may run
+        code += wait + log + read_byte + log_pending + let_it_in + log_calls + log_pending
+        # the first call leaves the byte where it is
+        code += wait + let_it_in + log_calls + log_pending
+        # only without a request it can be cleared
+        code += wait + clear + log_pending + read_byte + clear + log_pending + let_it_in + log_calls
+        # a reset of the UART takes the request back
+        code += wait
+        code += [0xBF00] * (len(code) % 2)      # write() has to start at a whole word
+        code += write(0x5000000C, 1 << 17) + write(0x5000000C, 0) + load(1, 0xE000E280)
+        code += [0x6820] + clear + log_pending + STOP
+        bytes_one_by_one = [chipsim.Request(b"x", timeout_ms=1)] * 4
+        result = run(code + handler, vectors={16 + 13: len(code)}, requests=bytes_one_by_one,
+                     model="uart", start_ms=1)
+        self.assertRegex(result.error, "0xde00")
+        uart1 = 1 << 13
+        self.assertEqual(logged(result, 10), [uart1, uart1, 1, 0, 3, 0, uart1, 0, 3, 0])
+
+    def test_adc_status(self):
+        log_status = [0x6B20, 0xC601]           # ldr r0, [r4, #48]; stmia r6!, {r0}
+        start = [0x6225]                        # str r5, [r4, #32]
+        wait = [0x6B20, 0x07C0, 0xD0FC]         # ldr r0, [r4, #48]; lsls r0, r0, #31; beq
+        clear, read_result = [0x6327], [0x6860]     # str r7, [r4, #48]; ldr r0, [r4, #4]
+
+        code = write(0x50000030, 2) + write(0x50000208, 1 << 28)            # PA1 is analog
+        code += write(0x50000218, 9 << 16) + write(0x400E0024, 2)           # slow, channel 1
+        code += load(4, 0x400E0000) + load(5, 0x801) + load(6, SRAM) + [0x2701]
+        code += start + log_status + wait + log_status + read_result + log_status
+        code += clear + start + wait + clear + start + wait + log_status    # nobody reads these
+        code += STOP
+        result = run(code)
+        self.assertRegex(result.error, "0xde00")
+        finished, busy, channel_1, valid, overrun = 1, 1 << 3, 1 << 4, 1 << 9, 1 << 17
+        self.assertEqual(logged(result, 4), [
+            busy | channel_1, finished | channel_1 | valid, finished | channel_1,
+            finished | channel_1 | valid | overrun])
+
+    def test_reset_values(self):
+        # what the manual lists for the Low Density parts
+        for address, value in (0x5000021C, 0xFF), (0x50000214, 0xFFFFFFFF), (0x50004000, 0xFFFFFFFF):
+            result = run(read(address) + load(6, SRAM) + [0xC601] + STOP)
+            self.assertEqual(logged(result, 1), [value], hex(address))
+
+
+# ---- arithmetic: an independent description in Python integers ----
+
+MASK = 0xFFFFFFFF
+
+
+def signed(value, bits=32):
+    value &= (1 << bits) - 1
+    return value - (1 << bits) if value >> (bits - 1) else value
+
+
+def add(a, b, carry=0):
+    total = a + b + carry
+    return total & MASK, total > MASK, signed(a) + signed(b) + carry != signed(total)
+
+
+def subtract(a, b, borrow=0):
+    return ((a - b - borrow) & MASK, a >= b + borrow,
+            signed(a) - signed(b) - borrow != signed(a - b - borrow))
+
+
+def shift_left(a, n):
+    return (a << n & MASK, a << n >> 32 & 1) if n else (a, None)
+
+
+def shift_right(a, n):
+    return (a >> n & MASK, a >> (n - 1) & 1) if n else (a & MASK, None)
+
+
+def rotate(a, n):
+    result = (a >> n % 32 | a << (32 - n % 32)) & MASK
+    return (result, result >> 31) if n else (a, None)
+
+
+def swapped(value, size):
+    return int.from_bytes(value.to_bytes(size, "little"), "big")
+
+
+# name: (instruction, function of r0, r1 and the carry flag). It returns the new
+# r0, then the new carry and overflow flag; missing or None: unchanged.
+# N and Z follow the result.
+SETS_FLAGS = {
+    "adds r0, r0, r1": (0x1840, lambda a, b, c: add(a, b)),
+    "subs r0, r0, r1": (0x1A40, lambda a, b, c: subtract(a, b)),
+    "adds r0, #200": (0x30C8, lambda a, b, c: add(a, 200)),
+    "subs r0, #200": (0x38C8, lambda a, b, c: subtract(a, 200)),
+    "adcs r0, r1": (0x4148, lambda a, b, c: add(a, b, c)),
+    "sbcs r0, r1": (0x4188, lambda a, b, c: subtract(a, b, 1 - c)),
+    "negs r0, r1": (0x4248, lambda a, b, c: subtract(0, b)),
+    "muls r0, r1": (0x4348, lambda a, b, c: (a * b & MASK,)),
+    "ands r0, r1": (0x4008, lambda a, b, c: (a & b,)),
+    "orrs r0, r1": (0x4308, lambda a, b, c: (a | b,)),
+    "eors r0, r1": (0x4048, lambda a, b, c: (a ^ b,)),
+    "bics r0, r1": (0x4388, lambda a, b, c: (a & ~b,)),
+    "mvns r0, r1": (0x43C8, lambda a, b, c: (~b & MASK,)),
+    "movs r0, #0": (0x2000, lambda a, b, c: (0,)),
+    "lsls r0, r1": (0x4088, lambda a, b, c: shift_left(a, b & 255)),
+    "lsrs r0, r1": (0x40C8, lambda a, b, c: shift_right(a, b & 255)),
+    "asrs r0, r1": (0x4108, lambda a, b, c: shift_right(signed(a), b & 255)),
+    "rors r0, r1": (0x41C8, lambda a, b, c: rotate(a, b & 255)),
+    "lsls r0, r1, #7": (0x01C8, lambda a, b, c: shift_left(b, 7)),
+    "lsrs r0, r1, #32": (0x0808, lambda a, b, c: shift_right(b, 32)),
+    "asrs r0, r1, #32": (0x1008, lambda a, b, c: shift_right(signed(b), 32)),
+}
+COMPARES = {
+    "cmp r0, r1": (0x4288, lambda a, b, c: subtract(a, b)),
+    "cmp r0, #200": (0x28C8, lambda a, b, c: subtract(a, 200)),
+    "cmn r0, r1": (0x42C8, lambda a, b, c: add(a, b)),
+    "tst r0, r1": (0x4208, lambda a, b, c: (a & b,)),
+}
+KEEPS_FLAGS = {
+    "add r0, r1": (0x4408, lambda a, b: a + b),
+    "mov r0, r1": (0x4608, lambda a, b: b),
+    "sxth r0, r1": (0xB208, lambda a, b: signed(b, 16)),
+    "sxtb r0, r1": (0xB248, lambda a, b: signed(b, 8)),
+    "uxth r0, r1": (0xB288, lambda a, b: b & 0xFFFF),
+    "uxtb r0, r1": (0xB2C8, lambda a, b: b & 0xFF),
+    "rev r0, r1": (0xBA08, lambda a, b: swapped(b, 4)),
+    "rev16 r0, r1": (0xBA48, lambda a, b: swapped(b >> 16, 2) << 16 | swapped(b & 0xFFFF, 2)),
+    "revsh r0, r1": (0xBAC8, lambda a, b: signed(swapped(b & 0xFFFF, 2), 16)),
+}
+CONDITIONS = {                      # b.. over the next instruction, movs r0, #0
+    "beq": lambda n, z, c, v: z, "bne": lambda n, z, c, v: not z,
+    "bcs": lambda n, z, c, v: c, "bcc": lambda n, z, c, v: not c,
+    "bmi": lambda n, z, c, v: n, "bpl": lambda n, z, c, v: not n,
+    "bvs": lambda n, z, c, v: v, "bvc": lambda n, z, c, v: not v,
+    "bhi": lambda n, z, c, v: c and not z, "bls": lambda n, z, c, v: not c or z,
+    "bge": lambda n, z, c, v: n == v, "blt": lambda n, z, c, v: n != v,
+    "bgt": lambda n, z, c, v: not z and n == v, "ble": lambda n, z, c, v: z or n != v,
+}
+
+
+def flags_of(result, carry, overflow):
+    return result >> 31 << 31 | (result == 0) << 30 | bool(carry) << 29 | bool(overflow) << 28
+
+
+def with_new_flags(function, a, b, flags):
+    carry, overflow = flags >> 29 & 1, flags >> 28 & 1
+    result, *new = function(a, b, carry)
+    new += [None] * (2 - len(new))
+    return result, flags_of(result, carry if new[0] is None else new[0],
+                            overflow if new[1] is None else new[1])
+
+
+def arithmetic_cases():
+    """(name, code, r0, r1, flags before, expected r0, expected flags)"""
+    values = [0, 1, 31, 32, 33, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF]
+    random = np.random.RandomState(5)
+    for name, (code, function) in {**SETS_FLAGS, **COMPARES, **KEEPS_FLAGS}.items():
+        operands = random.randint(0, 1 << 32, (16, 2), np.uint64).tolist()
+        operands += list(itertools.product(values, values))
+        for a, b in operands:
+            flags = int(random.randint(16)) << 28
+            if flags >> 30 == 3:            # negative and zero at the same time
+                flags ^= 1 << 31
+            if name in KEEPS_FLAGS:
+                expected = function(a, b) & MASK, flags
+            else:
+                expected = with_new_flags(function, a, b, flags)
+            if name in COMPARES:
+                expected = a, expected[1]
+            yield (name, [code], a, b, flags) + expected
+    for number, (name, holds) in enumerate(CONDITIONS.items()):
+        for bits in range(12):
+            flags = bits << 28
+            taken = holds(*(bool(flags >> bit & 1) for bit in (31, 30, 29, 28)))
+            after = flags if taken else with_new_flags(lambda a, b, c: (0,), 0, 0, flags)[1]
+            yield (name, [0xD000 | number << 8, 0x2000], 7, 0, flags, 7 if taken else 0, after)
+
+
+class ArithmeticTest(unittest.TestCase):
+    CASES_PER_RUN = 500             # 8 bytes of SRAM each
+
+    def check(self, cases):
+        # r7 reads r0, r1 and the flags of each case from a table in the flash,
+        # r6 writes r0 and the flags into the SRAM
+        code, table = [], b""
+        for _, instruction, a, b, flags, _, _ in cases:
+            code += [0xCF07, 0xF382, 0x8800] + instruction + [0xF3EF, 0x8200, 0xC605]
+            table += struct.pack("<3I", a, b, flags)
+        code += STOP + [0] * (len(code) % 2 ^ 1)
+        start = [0x4F00, 0xE001] + halves(CODE + 2 * (8 + len(code)))   # r7 = the table
+        start += [0x2620, 0x0636, 0xBF00, 0xBF00]                       # r6 = 0x20 << 24
+        result = run(start + code, table)
+        self.assertRegex(result.error, "0xde00")
+        found = np.frombuffer(result.sram, "<u4")[:2 * len(cases)].reshape(-1, 2).tolist()
+        for case, got in zip(cases, found, strict=True):
+            name, _, a, b, flags = case[:5]
+            self.assertEqual(["%08x" % v for v in got], ["%08x" % v for v in case[5:]],
+                             "%s with r0 = %08x, r1 = %08x, flags = %08x" % (name, a, b, flags))
+
+    def test_all_instructions(self):
+        cases = list(arithmetic_cases())
+        self.assertGreater(len(cases), 2500)
+        for first in range(0, len(cases), self.CASES_PER_RUN):
+            self.check(cases[first:first + self.CASES_PER_RUN])
+
+    def test_cycles(self):
+        # r0 = 125 * 8, then 1000 turns of subs, nop, bne: 1 + 1 + 3 cycles.
+        # They lie in two words of the flash, the first one after a jump.
+        loop = [0x207D, 0x00C0, 0x3801, 0xBF00, 0xD1FC] + STOP
+        for timing, cycles in ("no waits", 5000), ("calibrated", 7000), ("pessimistic", 8000):
+            with self.subTest(timing=timing):
+                self.assertAlmostEqual(run(loop, timing=timing).ms * 22118.4, cycles, delta=15)
+
+
+class FramesTest(unittest.TestCase):
+    def test_unknown_encoding(self):
+        with self.assertRaisesRegex(ValueError, "'PAL'"):
+            chipsim.bridge_frames([], "PAL")
+
+
+if __name__ == "__main__":
+    unittest.main()

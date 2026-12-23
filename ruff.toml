@@ -1,0 +1,17 @@
+# Rules for "ruff check", which the CI runs (version: tests/requirements.txt).
+# Errors and likely bugs, hardly any style; "ruff format" is not used.
+
+line-length = 110
+# syntax that Python 3.9 (Raspberry Pi OS 11) does not know yet is an error
+target-version = "py39"
+
+[lint]
+select = [
+    "E",    # pycodestyle
+    "W",
+    "F",    # Pyflakes: undefined or unused names, wrong format strings
+    "B",    # flake8-bugbear: likely bugs
+]
+
+[lint.per-file-ignores]
+"pi/mel007_screen.py" = ["B904"]    # "raise ... from ...": the messages say it all without it
