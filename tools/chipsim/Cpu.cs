@@ -244,7 +244,8 @@ class Cpu
     int exception;                      // number of the running exception, 0 = main program
 
     public uint Address;                // of the current instruction
-    public uint StackLow;               // lowest stack pointer so far
+    public uint StackLow = uint.MaxValue;       // lowest stack pointer so far
+    public bool LockedUp;               // a fault inside the handler for faults
     public long LongestBlocked;         // most cycles in a row in which an interrupt had to wait
     long blockedFrom;
     public bool CheckInterrupts;        // something changed that could let one in
@@ -262,8 +263,7 @@ class Cpu
     public void Reset()
     {
         exception = 0;
-        masked = false;
-        StackLow = uint.MaxValue;
+        masked = LockedUp = CheckInterrupts = false;
         SetStack(chip.Vector(0));
         BranchExchange(chip.Vector(1));
     }
@@ -328,12 +328,17 @@ class Cpu
 
     void TakeInterrupt()
     {
-        int next = masked ? 0 : chip.Core.Next(exception);
-        if (next == 0) {
+        int next = chip.Core.Next(exception, masked);
+        if (next == 0)
             CheckInterrupts = false;
-            return;
-        }
+        else
+            Enter(next);
+    }
+
+    void Enter(int next)
+    {
         chip.Core.Acknowledge(next);
+        LockedUp = false;
 
         uint status = Flags() | (r[Sp] & 4) << 7 | (uint)exception;     // bit 9: SP was odd
         uint[] frame = { r[0], r[1], r[2], r[3], r[12], r[Lr], pc, status };
@@ -344,6 +349,31 @@ class Cpu
         SetBlocking(masked, next);
         chip.Now += 16;
         BranchExchange(chip.Vector(next));
+    }
+
+    /* The instruction at Address cannot be executed. */
+    public void Fault()
+    {
+        LockedUp = true;
+        if (exception == CoreUnit.Nmi || exception == CoreUnit.Fault)
+            return;
+        pc = Address;
+        try {
+            Enter(CoreUnit.Fault);
+        } catch (HardFault) {           // no stack, no handler
+            SetBlocking(masked, CoreUnit.Fault);
+            LockedUp = true;
+        }
+    }
+
+    /* Instead of Step() while the CPU is locked up: only the NMI or a reset
+     * gets it out of there. */
+    public void StandStill(long until)
+    {
+        if (CheckInterrupts)
+            TakeInterrupt();
+        else
+            chip.Now = Math.Max(chip.Now, until);
     }
 
     void LeaveException(uint target)

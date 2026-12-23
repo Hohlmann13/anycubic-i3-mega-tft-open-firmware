@@ -42,6 +42,15 @@ class Timer
     }
 }
 
+/* The chip started again. */
+class Restart
+{
+    public double Time;             // microseconds since power-on
+    public bool ByWatchdog;         // else the firmware asked for it
+    public bool ToLdrom;            // what starts: the bootloader or the firmware
+    public bool WatchdogOn;         // was it still counting?
+}
+
 class Chip
 {
     public const uint FlashSize = 0x8000;
@@ -58,11 +67,13 @@ class Chip
     public readonly UartUnit Uart;
     public readonly UsbUnit Usb;
     public readonly PwmUnit Pwm;
+    public readonly WatchdogUnit Watchdog;
     public readonly Board Board;
     public readonly Host Host;
 
     public string Error;                    // why the run ended early, else null
-    public string ResetTo;                  // set when the firmware reset the chip
+    public readonly List<Restart> Restarts = new List<Restart>();
+    public readonly List<string> Faults = new List<string>();       // see Options.HardFault
     public readonly List<string> IgnoredWrites = new List<string>();
 
     readonly uint[] flash = new uint[FlashSize / 4];
@@ -72,6 +83,7 @@ class Chip
     readonly int ramWait, gpioWait, apbWait, dataWait;
     long nextEvent = Timer.Off;
     bool stopped;
+    Restart restart;                        // one that comes after this instruction
 
     public Chip(Options options, byte[] image, List<Request> requests)
     {
@@ -94,7 +106,7 @@ class Chip
         Add(Uart = new UartUnit(this));
         Add(Usb = new UsbUnit(this));
         Add(Pwm = new PwmUnit(this));
-        Add(new MissingUnit(this, "the watchdog", 0x40004000));
+        Add(Watchdog = new WatchdogUnit(this));
         Add(new MissingUnit(this, "timer 0/1", 0x40010000));
         Add(new MissingUnit(this, "timer 2/3", 0x40110000));
         Board = new Board(this);
@@ -132,12 +144,41 @@ class Chip
         Cpu.Reset();
     }
 
-    /* The firmware asked for a reset: the run ends here, the report says
-     * whether the bootloader or the firmware would start. */
-    public void SystemReset()
+    /* A reset by the firmware or by the watchdog, after this instruction. */
+    public void SystemReset(bool byWatchdog)
     {
-        ResetTo = Fmc.BootsLdrom ? "LDROM" : "APROM";
-        Stop();
+        /* ISPCON.BS decides what starts. It survives a reset by the firmware,
+         * any other one loads it from CONFIG0.CBS again. */
+        restart = new Restart {
+            ByWatchdog = byWatchdog,
+            ToLdrom = byWatchdog ? !Options.Cbs : Fmc.BootsLdrom,
+        };
+        nextEvent = Now;
+    }
+
+    /* Everything starts again except the SRAM and what the world outside does.
+     * The run ends where the bootloader would start: it is not modelled. */
+    void DoRestart()
+    {
+        restart.Time = Micros(Now);
+        restart.WatchdogOn = Watchdog.On;
+        Restarts.Add(restart);
+        if (restart.ToLdrom)
+            Stop();
+        else {
+            if (restart.ByWatchdog)
+                Now += Cycles(Watchdog.ResetMicros);
+            Reset();
+            SetClock(SystemUnit.InternalClock);
+            Board.PinsChanged();
+            Host.Unplugged();
+        }
+        restart = null;
+    }
+
+    public void NoteIgnoredWrite(uint address)
+    {
+        IgnoredWrites.Add(Hex(address) + " (PC 0x" + Cpu.Address.ToString("x4") + ")");
     }
 
     public void Stop()
@@ -147,14 +188,30 @@ class Chip
 
     public void Run()
     {
-        try {
-            while (!stopped) {
-                if (Now >= nextEvent)
-                    RunTimers();
-                Cpu.Step();
+        while (!stopped)
+            try {
+                RunUntilFault();
+            } catch (ChipError error) {
+                string text = error.Message + " (PC 0x" + Cpu.Address.ToString("x4") + ")";
+                if (Options.HardFault && error is HardFault) {
+                    Faults.Add(text);
+                    Cpu.Fault();
+                } else {
+                    Error = text;
+                    Stop();
+                }
             }
-        } catch (ChipError error) {
-            Error = error.Message + " (PC 0x" + Cpu.Address.ToString("x4") + ")";
+    }
+
+    void RunUntilFault()
+    {
+        while (!stopped) {
+            if (Now >= nextEvent)
+                RunTimers();
+            if (Cpu.LockedUp)
+                Cpu.StandStill(nextEvent);
+            else
+                Cpu.Step();
         }
     }
 
@@ -214,6 +271,8 @@ class Chip
             timer.Due = Timer.Off;
             timer.Fire(due);
         }
+        if (restart != null)
+            DoRestart();
         FindNextEvent();
     }
 

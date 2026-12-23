@@ -143,8 +143,7 @@ abstract class RegisterUnit : Unit
         Register register = registers[offset];
         uint refused = (before ^ value) & register.Locked;
         if (refused != 0 && !Chip.Sys.Unlocked) {
-            Chip.IgnoredWrites.Add(Chip.Hex(Base + offset)
-                                   + " (PC 0x" + Chip.Cpu.Address.ToString("x4") + ")");
+            Chip.NoteIgnoredWrite(Base + offset);
             value ^= refused;
         }
         Refuse(offset, (before ^ value) & ~register.Modelled);
@@ -162,6 +161,7 @@ class SystemUnit : RegisterUnit
     const double CrystalClock = 12e6;
     const double CrystalStart = 2000, PllStart = 100;       // microseconds until stable
 
+    const uint ResetSource = 0x04, NmiSelect = 0x380, NmiEnable = 1u << 8;
     const uint ResetControl1 = 0x08, ResetControl2 = 0x0C, WriteProtection = 0x100;
     const uint PowerControl = 0x200, ApbClock = 0x208, ClockStatus = 0x20C,
                Select0 = 0x210, Select1 = 0x214, Divider = 0x218, PllControl = 0x220;
@@ -170,6 +170,7 @@ class SystemUnit : RegisterUnit
 
     double crystalStable, pllStable;        // times in microseconds
     int unlockStep;                         // values of the unlock sequence seen so far
+    uint resetSource = 1;                   // power-on; nothing but the firmware clears it
 
     public SystemUnit(Chip chip) : base(chip, "system control", 0x50000000)
     {
@@ -192,11 +193,16 @@ class SystemUnit : RegisterUnit
         Define(Divider, 0, 0x00FF0FFF);
         Define(0x21C, 0xFF, ~0u);                       // CLKSEL2 (Low Density)
         Define(PllControl, 0x0005C22E, 0x5FFFF);        // from the crystal, not bypassed
+        Define(NmiSelect, 0, 31 | NmiEnable, NmiEnable);
     }
 
+    /* The real chip leaves the crystal running when the firmware resets it.
+     * Here it always starts again, and the firmware has to wait for it. */
     public override void Reset()
     {
         base.Reset();
+        if (Chip.Restarts.Count > 0)
+            resetSource |= Chip.Restarts[Chip.Restarts.Count - 1].ByWatchdog ? 1u << 2 : 1u << 5;
         crystalStable = pllStable = double.PositiveInfinity;
         unlockStep = 0;
     }
@@ -246,6 +252,11 @@ class SystemUnit : RegisterUnit
     bool PllRuns
     {
         get { return CrystalRuns && Time >= pllStable && (Read(PllControl) & 5u << 16) == 0; }
+    }
+
+    bool SlowRuns
+    {
+        get { return Chip.Options.SlowClock > 0 && (Read(PowerControl) & InternalSlow) != 0; }
     }
 
     double PllClock
@@ -314,6 +325,27 @@ class SystemUnit : RegisterUnit
         }
     }
 
+    public double WatchdogClock
+    {
+        get {
+            uint selection = Read(Select1) & 3;
+            return Source("the watchdog", selection, selection == 3 && SlowRuns,
+                          Chip.Options.SlowClock);
+        }
+    }
+
+    /* The interrupt that is the NMI, too, as a mask; 0 for none. The manual of
+     * the chip knows no enable bit for that, a header for its family does. */
+    public uint NmiSources
+    {
+        get {
+            uint selection = Read(NmiSelect);
+            bool works = Chip.Options.Nmi == 1
+                         || Chip.Options.Nmi == 2 && (selection & NmiEnable) != 0;
+            return works ? 1u << (int)(selection & 31) : 0;
+        }
+    }
+
     public bool ClockOn(int bit)
     {
         return (Read(ApbClock) >> bit & 1) != 0;
@@ -336,11 +368,15 @@ class SystemUnit : RegisterUnit
     {
         if (offset == WriteProtection)
             return Unlocked ? 1u : 0;
+        if (offset == ResetSource)
+            return resetSource;
         if (offset == ClockStatus) {
             uint power = Read(PowerControl);
-            return (CrystalRuns ? 1u : 0) | (PllRuns ? 4u : 0) | (power & InternalSlow)
+            return (CrystalRuns ? 1u : 0) | (PllRuns ? 4u : 0) | (SlowRuns ? 8u : 0)
                    | (power & InternalFast) << 2;
         }
+        if (offset == NmiSelect && Chip.Options.Nmi != 2)
+            return base.Read(offset) & ~NmiEnable;      // this chip does not have the bit
         return base.Read(offset);
     }
 
@@ -348,6 +384,8 @@ class SystemUnit : RegisterUnit
     {
         if (offset == WriteProtection)
             Unlock(value);
+        else if (offset == ResetSource)
+            resetSource &= ~value;
         else
             base.Write(offset, value);
     }
@@ -369,6 +407,9 @@ class SystemUnit : RegisterUnit
             break;
         case PllControl:
             pllStable = Time + PllStart;
+            break;
+        case NmiSelect:
+            Chip.Core.CheckNmi();
             break;
         }
         if (offset >= PowerControl)
@@ -488,8 +529,9 @@ class GpioUnit : Unit
     }
 }
 
-/* Flash memory controller. Only the choice of what starts after a reset;
- * reading and programming the flash through it is not modelled. */
+/* Flash memory controller. Only the choice of what starts after a reset (it
+ * survives one, but the run goes on only when that was the firmware, which is
+ * the default here); reading and programming the flash is not modelled. */
 class FlashUnit : RegisterUnit
 {
     const uint Control = 0x00, Trigger = 0x10;
@@ -518,6 +560,104 @@ class FlashUnit : RegisterUnit
     {
         if (offset == Trigger && value != 0)
             throw new ModelError("reading and programming the flash is not modelled");
+    }
+}
+
+/* The watchdog on the internal 10 kHz oscillator. At the time-out it raises
+ * its interrupt, 1024 of its clocks later it resets the chip. */
+class WatchdogUnit : Peripheral
+{
+    const int Irq = 1, ClocksToReset = 1024, ClocksOfReset = 63;
+    const uint CountAgain = 1, ResetEnable = 1u << 1, ResetFlag = 1u << 2, TimeoutFlag = 1u << 3,
+               InterruptEnable = 1u << 6, Enable = 1u << 7, Interval = 7u << 8;
+
+    readonly Timer timeout, reset;
+    uint control, flags;
+    bool resetting;                     // the next reset is ours
+
+    public WatchdogUnit(Chip chip) : base(chip, "the watchdog", 0x40004000, 0)
+    {
+        timeout = chip.NewTimer(Timeout, false);
+        reset = chip.NewTimer(ResetChip, false);
+    }
+
+    public override void Reset()
+    {
+        control = Interval;
+        flags = resetting ? ResetFlag : 0;      // tells afterwards who it was
+        resetting = false;
+        timeout.Due = reset.Due = Timer.Off;
+        UpdateLine();
+    }
+
+    public bool On
+    {
+        get { return (control & Enable) != 0; }
+    }
+
+    double Micros(int clocks)
+    {
+        return clocks * 1e6 / Chip.Sys.WatchdogClock;
+    }
+
+    /* How long it keeps the chip in reset. */
+    public double ResetMicros
+    {
+        get { return Micros(ClocksOfReset); }
+    }
+
+    void Timeout(long due)
+    {
+        CheckRunning();
+        if ((control & InterruptEnable) != 0)
+            flags |= TimeoutFlag;
+        UpdateLine();
+        Chip.Start(reset, due + Chip.Cycles(Micros(ClocksToReset)));
+    }
+
+    void ResetChip(long due)
+    {
+        resetting = true;
+        Chip.SystemReset(true);
+    }
+
+    void UpdateLine()
+    {
+        Chip.Core.SetLine(Irq, (flags & TimeoutFlag) != 0 && (control & InterruptEnable) != 0);
+    }
+
+    public override uint Read(uint offset)
+    {
+        if (offset != 0)
+            throw Unknown(offset);
+        return control | flags;
+    }
+
+    /* All of the register is write-protected. */
+    public override void Write(uint offset, uint value)
+    {
+        if (offset != 0)
+            throw Unknown(offset);
+        Refuse(offset, value & ~(Interval | Enable | InterruptEnable | TimeoutFlag | ResetFlag
+                                 | ResetEnable | CountAgain));      // debugger, wake-up
+        if (!Chip.Sys.Unlocked) {
+            Chip.NoteIgnoredWrite(Base + offset);
+            return;
+        }
+        uint before = control;
+        control = value & (Interval | Enable | InterruptEnable | ResetEnable);
+        flags &= ~(value & (TimeoutFlag | ResetFlag));
+        if (!On)
+            timeout.Due = reset.Due = Timer.Off;
+        else if ((control & ResetEnable) == 0)
+            throw new ModelError("the watchdog is only modelled with its reset");
+        else if ((before & Enable) == 0 || (value & CountAgain) != 0) {
+            int clocks = 1 << 4 + 2 * (int)((control & Interval) >> 8);
+            reset.Due = Timer.Off;
+            Chip.Start(timeout, Chip.Now + Chip.Cycles(Micros(clocks)));
+        } else if (((before ^ control) & Interval) != 0)
+            throw new ModelError("the watchdog gets another interval while it counts");
+        UpdateLine();
     }
 }
 

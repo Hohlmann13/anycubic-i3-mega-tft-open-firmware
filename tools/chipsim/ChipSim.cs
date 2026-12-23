@@ -41,6 +41,12 @@ class Options
     public int RamWait = 0, GpioWait = 1, ApbWait = 1;
 
     public bool Crystal = true;     // false: the 12 MHz crystal never starts
+    public double SlowClock = 10000;    // Hz of the "10 kHz" oscillator; 0: it never starts
+    public bool Cbs = true;         // CONFIG0.CBS, for a reset by the watchdog: false = the
+                                    // bootloader starts first
+    public int Nmi = 1;             // NMI_SEL works as in the manual; 2: only with its bit 8,
+                                    // as in the header for the whole family; 0: not at all
+    public bool HardFault = false;  // true: a HardFault starts its handler, not only the end
     public int Seed = 1;            // content of the SRAM at power-on
 
     public bool Uart = false;       // requests over UART1 instead of USB
@@ -76,6 +82,10 @@ class Options
         case "gpio_wait": GpioWait = (int)value; break;
         case "apb_wait": ApbWait = (int)value; break;
         case "crystal": Crystal = value != 0; break;
+        case "slow_clock": SlowClock = value; break;
+        case "cbs": Cbs = value != 0; break;
+        case "nmi": Nmi = (int)value; break;
+        case "hard_fault": HardFault = value != 0; break;
         case "seed": Seed = (int)value; break;
         case "uart": Uart = value != 0; break;
         case "gap": Gap = value; break;
@@ -164,7 +174,9 @@ static class Program
         Panel panel = chip.Board.Panel;
         List<string> fields = new List<string>();
         fields.Add("\"error\":" + Text(chip.Error));
-        fields.Add("\"reset_to\":" + Text(chip.ResetTo));
+        fields.Add("\"resets\":" + List(chip.Restarts.Select(RestartFields)));
+        fields.Add("\"faults\":" + List(chip.Faults.Select(Text)));
+        fields.Add("\"watchdog_on\":" + Bool(chip.Watchdog.On));
         fields.Add("\"time\":" + Number(chip.Micros(chip.Now)));
         fields.Add("\"pc\":" + chip.Cpu.Address);
         fields.Add("\"stack_low\":" + chip.Cpu.StackLow);
@@ -193,6 +205,12 @@ static class Program
         fields.Add("\"sram\":" + Text(Convert.ToBase64String(chip.SramContent())));
         fields.Add("\"picture\":" + Text(Convert.ToBase64String(panel.PictureBytes())));
         return "{" + string.Join(",\n", fields) + "}\n";
+    }
+
+    static string RestartFields(Restart restart)
+    {
+        return List(new[] { Number(restart.Time), Text(restart.ByWatchdog ? "watchdog" : "firmware"),
+                            Text(restart.ToLdrom ? "LDROM" : "APROM"), Bool(restart.WatchdogOn) });
     }
 
     static string AnswerFields(Answer answer)

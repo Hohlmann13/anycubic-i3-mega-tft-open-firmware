@@ -288,10 +288,18 @@ def tone_of(row):
 Port = collections.namedtuple("Port", "mode input_off output mask function")
 
 
+# The chip started again: when (ms since power-on), because of whom ("firmware" or
+# "watchdog"), from where ("APROM", or "LDROM", which ends the run), and
+# whether the watchdog was still counting at that moment
+Reset = collections.namedtuple("Reset", "ms by to watchdog_on")
+
+
 class Result:
     def __init__(self, fields):
         self.error = fields["error"]                # why the run ended early, or None
-        self.reset_to = fields["reset_to"]          # "LDROM" or "APROM" after a reset
+        self.resets = [Reset(reset[0] / 1000, *reset[1:]) for reset in fields["resets"]]
+        self.faults = fields["faults"]              # HardFaults, with the option hard_fault=1
+        self.watchdog_on = fields["watchdog_on"]    # at the end
         self.ms = fields["time"] / 1000             # simulated time
         self.pc = fields["pc"]
         self.stack_low = fields["stack_low"]        # lowest stack pointer
@@ -328,6 +336,11 @@ class Result:
         self.sram = base64.b64decode(fields["sram"])
         self.picture = np.frombuffer(base64.b64decode(fields["picture"]),
                                      dtype="<u2").reshape(320, 480)
+
+    @property
+    def reset_to(self):
+        """Where the last reset led, None without one. "LDROM" ended the run."""
+        return self.resets[-1].to if self.resets else None
 
     @property
     def total_ms(self):
