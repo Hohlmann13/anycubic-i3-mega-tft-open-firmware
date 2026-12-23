@@ -1,0 +1,213 @@
+# Testing
+
+Three kinds of tests, from the desk to the printer:
+
+1. [Offline tests](#offline-tests): need no display.
+2. [Check of a display](#check-of-a-display): about 10 minutes at the real
+   display, for new firmware and for a board you have just set up.
+3. [Endurance test](#endurance-test): watches the Raspberry Pi during a long
+   print.
+
+[What was tested how](#what-was-tested-how) has the list. The rule for
+it, and for everything else that is written in this project: **a function is
+only called tested on hardware after it was**, with that version of the
+firmware or the bridge. Everything else is called simulated or untested.
+
+## Offline tests
+
+```
+python -m pip install -r tests/requirements.txt
+python -m unittest discover -s tests
+python -m unittest tests.test_check -v          # one file
+```
+
+numpy and pyserial are enough for most of them; what needs more is skipped.
+
+There are two models of the display:
+
+* [tools/mel007_sim.py](../tools/mel007_sim.py) knows the protocol and answers
+  like the display. It is used to test the bridge and the tools.
+* The [chip simulator](../tools/chipsim/README.md) runs the real firmware image
+  and looks at every signal between the chip and the panel. Its tests are in
+  `tests/test_firmware.py` and need a firmware that you have
+  [built](jailbreak.md#5-build) from the same source. Without one they are
+  skipped, or fail if `MEL007_REQUIRE_FW=1` is set.
+
+GitHub does the following on every push (`.github/workflows/ci.yml`), and again
+before a release: it builds the firmware and both bootloaders with warnings as
+errors, lets the compiler analyze the C code, checks the Python code with ruff
+and the shell scripts with shellcheck, and runs all tests on Linux without
+skipping one. The run shows the simulated speed and has the images as a
+download.
+
+## Check of a display
+
+[tools/mel007_check.py](../tools/mel007_check.py) sends pictures and tones to the
+display, asks short questions, and writes a report. It runs on the Pi (over SSH)
+or on a PC and works with every firmware since 0.3.2. You sit in front of the
+display and answer with `y` (yes) or `n` (no) and Enter. Do not run it during a
+print. In the folder of this repository:
+
+```
+python3 tools/mel007_check.py /dev/mel007                       # all steps
+python3 tools/mel007_check.py /dev/mel007 --steps link,touch    # only these
+```
+
+| Step | What happens | Your part |
+|---|---|---|
+| `link` | 200 short questions, 300 random frames, wrong frames, frames that break off | – |
+| `speed` | the [benchmark](klipperscreen.md#how-fast-is-it); fails if a page takes more than 1 s, and with `--compare OLD.json` if the display is more than 25 % slower than in that report | – |
+| `picture` | five groups of pictures | look for wrong pixels, stripes, shifted lines, wrong colours |
+| `sound` | tones while the picture changes; firmware 0.5.0 or later | listen, and type what a tuner app shows for 440 Hz |
+| `touch` | five yellow crosses; one that you miss comes a second time | tap them; more than 15 pixels away means: calibrate |
+| `watchdog` | the display hangs in five ways and has to come back within 20 s; needs the image `mel007_hangtest.bin`, which is built with the firmware and in no release | do not touch it |
+
+* If the service `mel007-screen` runs, the program asks whether it may stop it
+  (with `sudo`), and starts it again at the end, whatever happens.
+* Ctrl-C stops the check at any time. Only while a firmware is written, it waits
+  until that is done.
+* The report is in `~/mel007-check/`, once as text and once as JSON. It has the
+  versions, numbers and answers, the type of the computer, and what you typed
+  about a wrong picture, but no names and no paths.
+* A step that could not be done is `skipped`, with the reason.
+* The last step, `display at the end`, always comes: the firmware that has to stay
+  on the display must run. If it says `FAILED`, the last lines tell the command that
+  writes it.
+* The exit code is 0 if nothing failed, and 1 if something did or if the check was
+  stopped.
+
+**In `picture`** most groups are divided into upright parts, each drawn with another
+command: from left to right FILL (only plain colours), BLIT, BLIT_RLE, BLIT_PAL. So
+tell the program where you see something wrong. If the panel cannot take its pixels
+as fast as they come, a firmware with a slower bus helps. Give it with
+`--slow SLOW.bin`, and the program offers it when it is needed.
+
+**In `sound`** nobody hears whether a tone has the right pitch. Without a number from a
+tuner app the report says `THE PITCH WAS NOT CHECKED`, and then it was not tested.
+
+**In `watchdog`** the report shows how the display came back: `cause 01…` is the
+interrupt of the watchdog, `cause 00…` its reset. It has to be the reset for hang 5
+and the interrupt for the others, else the step fails.
+
+### Writing a firmware
+
+```
+python3 tools/mel007_check.py /dev/mel007 --flash mel007.bin
+```
+
+shows version, size and SHA256 of the file and asks before it writes. No option
+skips this question. More about updates:
+[klipperscreen.md](klipperscreen.md#firmware-updates-from-the-pi).
+
+A file that was damaged on its way to the Pi still looks like a firmware, but the
+display does not start with it. So put a file `SHA256SUMS` next to it: the program
+compares, and refuses a file that does not fit. Releases have one. For images that you
+have built, make it on the computer that built them, and copy it together with **all**
+images:
+
+```
+sha256sum *.bin > SHA256SUMS
+```
+
+Without it the program says `SHA256 NOT COMPARED`. Then compare the number yourself.
+
+The test image must not stay on the display, so a check that ends with it counts as
+failed. After `--flash mel007_hangtest.bin --steps watchdog` write `mel007.bin` again.
+
+### A whole round for a new firmware
+
+```
+python3 tools/mel007_check.py /dev/mel007 --round NEW.bin \
+    --hangtest mel007_hangtest.bin --slow SLOW.bin --back OLD.bin
+```
+
+measures the speed of the firmware that is on the display, writes NEW, does all
+steps with it and compares the speed, writes the test image for the step
+`watchdog`, and at the end NEW again. Each write is a question. The other three
+files are optional:
+
+* Without the test image there is no step `watchdog`.
+* SLOW (a slower bus) is offered if a picture is wrong. If it helps, it is the one that
+  stays: `link` and `speed` are repeated with it, and the other steps go on with it.
+* OLD is offered at the end if something has failed that neither SLOW nor a calibration
+  of the touch solves.
+
+## Endurance test
+
+[pi/mel007_record.py](../pi/mel007_record.py) runs on the Pi during a long print.
+It only reads, and needs no `sudo`. First a short try, with a heater switched on:
+
+```
+python3 pi/mel007_record.py --hours 0.1
+```
+
+It ends with `NOT COMPLETE`, because nothing was printed and the memory needs
+1.5 hours; everything else should say `passed`. Then start a print of more than 8
+hours. As soon as it prints, start the test:
+
+```
+nohup python3 pi/mel007_record.py --hours 8 > ~/mel007-record.log 2>&1 &
+```
+
+You can close SSH now. The results are in `~/mel007-record/<date-time>/`:
+`summary.txt`, and `samples.csv` with the CPU time and the memory every 10 s.
+
+* Passed means: a file was printed at least 95 % of the time, the bridge needed less
+  than 15 % of one core on average, its memory did not grow, the service neither
+  restarted nor hung, and no new errors are in its log or in `klippy.log`.
+* Exit code: 0 passed, 1 failed, 2 not completely measured.
+* Do not restart Klipper or the bridge during the test, and end it (Ctrl-C, or
+  `pkill -TERM -f mel007_record.py`) before you switch the printer off: that would
+  count as an error.
+* The summary quotes lines from the logs. Read them before you publish it.
+
+## What was tested how
+
+All of it was done on **one** display, so far. The date is the one of the release
+whose documents first say so; the test itself was a little earlier. "NUC120" is the
+real display, connected to a PC. Only the version in the table was tested, later
+changes are in the second table. "Simulated" is about the code of today, and
+"host side only" means: the tool was tested against `mel007_sim.py`, but no simulator
+runs the real bootloader.
+
+| Function | Simulated | On the real NUC120 | On a Raspberry Pi |
+|---|---|---|---|
+| Lock check, chip erase, writing over SWD | – | 0.3.2, 2026-12-09 | – |
+| Panel: FILL, BLIT, BLIT_RLE | yes | 0.3.2, 2026-12-09 | Pi 3, 0.3.3, 2026-12-16 |
+| BLIT_PAL | yes | – | Pi 3, 0.3.3, 2026-12-16 |
+| Touch with calibration | yes, without noise | 0.3.2, 2026-12-09: about 5 px mean error | Pi 3, 0.3.3, 2026-12-16 |
+| Buzzer: it sounds; nobody has checked the pitch | yes | 0.3.2, 2026-12-09 | – |
+| Cold start from USB power alone | – | 0.3.2, 2026-12-09 | – |
+| USB on J5 | yes | 0.3, 2026-12-09: 173 KB/s on Windows | Pi 3, 0.3.3, 2026-12-16: 109 KB/s |
+| UART on J1 | yes | 0.3, 2026-12-09, through a USB-serial adapter: 60 KB/s | **untested** on GPIO 14/15 |
+| Update over USB, also after an interrupted one | host side only | 0.3, 2026-12-09: 2.0 s | Pi 3, 0.3.3, 2026-12-16, without an interruption |
+| Update over J1 | host side only | 0.3.2, 2026-12-09 | – |
+| Rescue mode (finger on the screen at power-on) | host side only | 0.3.2, 2026-12-09 | – |
+| 400 random commands, port opened 20 times | yes | 0.3, 2026-12-09, over USB | – |
+| Frames with a wrong CRC, frames that break off | yes | **no record**, `link` checks both | – |
+| Bridge for KlipperScreen | yes | 0.3.2, 2026-12-09, from a PC | Pi 3, 0.3.3, 2026-12-16: 0.18 s for a page |
+| Portrait mode | yes | – | Pi 3, 0.4.0, 2026-12-19 |
+| Installer, with `--rotate 90` and `270` | yes, without systemd | – | Pi 3, 0.4.0, 2026-12-19 |
+| Long print | – | – | **untested** |
+
+New since 0.4.1. **All of it is simulated only, the test on hardware is pending:**
+
+| Function | Simulated | On the real NUC120 | On a Raspberry Pi | Will be tested with |
+|---|---|---|---|---|
+| Faster USB and panel bus (`-O2`, tighter loops) | yes, but not what the panel makes of it | pending | pending | `link`, `speed`, `picture` |
+| Right pitch | yes, on the pin | pending | pending | `sound`, with a tuner app |
+| Tones in the background, at most 2 s | yes, on the pin | pending | pending | `sound` |
+| Refused frames: text outside, too many pixels | yes | pending | pending | `link` |
+| Watchdog | yes | pending | pending | `watchdog` |
+| Update that writes the vectors last | host side only | pending | pending | `--flash` |
+| Faster encoder and second thread of the bridge | yes | – | pending | `speed` |
+| Smaller pieces of a picture over J1 | yes | pending | pending | by hand |
+| Bridge: unplugged, hanging or restarted display, Xvfb that restarts | yes | – | pending | by hand |
+| Sounds from Klipper: M300, melodies, click | yes, with a simulated Moonraker | – | pending | by hand |
+| New installer, uninstalling, `mel007_flash.sh` | yes, without systemd | – | pending | by hand |
+| Statistics and benchmark of the bridge | yes | – | pending | `speed`, by hand |
+| `mel007_record.py` | yes | – | pending | a long print |
+| `mel007_check.py` | yes | pending | pending | itself |
+
+After a test, move the row up with version and date. The numbers go into
+[protocol.md](protocol.md#measurements).
