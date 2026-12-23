@@ -22,7 +22,11 @@ deleted at any time.
 python tools/chipsim/chipsim.py bench                 # speed of firmware/build/mel007.bin
 python tools/chipsim/chipsim.py bench other.bin       # without a row for BLIT_PAL before 0.3.3
 python -m unittest tests.test_firmware -v             # the firmware's tests
+python -m unittest tests.test_update -v               # updates, rescue mode, the bridge
 ```
+
+The tests that update from release 0.4.0 and go back to it need the `mel007.bin`
+of that release. Set the variable `MEL007_FW_OLD` to its path, else they are skipped.
 
 From Python (`tools/chipsim` and `tools` on the module path):
 
