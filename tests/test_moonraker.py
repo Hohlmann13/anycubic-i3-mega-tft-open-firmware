@@ -481,7 +481,9 @@ class ConnectionTest(ClientCase):
         self.expect(HANDSHAKE)
         self.moonraker.call(n=2)
         self.assertEqual(self.new_events(), [("beep", {"n": 2})])
-        self.assertIn("RuntimeError: a bug", self.log[1])
+        # not "no connection": mel007_record.py must see it
+        self.assertEqual(self.log[1], "a bug in the connection to Moonraker "
+                                      "(RuntimeError: a bug), trying again")
 
     def test_name_in_use(self):
         """A second bridge gets no sounds as long as the first one runs."""

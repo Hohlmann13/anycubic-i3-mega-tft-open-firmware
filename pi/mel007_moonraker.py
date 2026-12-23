@@ -164,8 +164,13 @@ class MoonrakerClient:
                     # While Moonraker is not running, the reason changes from
                     # "closed" to "refused" or "no such file": logged once
                     away = isinstance(e, (ConnectionError, FileNotFoundError))
-                    self._say("no connection to Moonraker at %s (%s: %s), trying again"
-                              % (self._path, type(e).__name__, e), "away" if away else None)
+                    # mel007_record.py does not count the first text as an
+                    # error of the bridge. Anything else is a bug and has to.
+                    what = ("no connection to Moonraker at %s" % self._path
+                            if isinstance(e, (OSError, Refused)) else
+                            "a bug in the connection to Moonraker")
+                    self._say("%s (%s: %s), trying again" % (what, type(e).__name__, e),
+                              "away" if away else None)
             self._sleep(self._retry)
             self._retry = min(2 * self._retry, RETRY_MAX)
 
