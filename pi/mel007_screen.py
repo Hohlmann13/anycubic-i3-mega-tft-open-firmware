@@ -12,6 +12,7 @@
 #   python3 mel007_screen.py run --port /dev/mel007
 #   python3 mel007_screen.py calibrate --port /dev/mel007
 #   python3 mel007_screen.py pattern --port /dev/mel007   (no X needed)
+#   python3 mel007_screen.py bench --port /dev/mel007     (no X needed)
 #
 # Needs python3-numpy, python3-serial and python3-xlib (or xdotool).
 #
@@ -279,24 +280,33 @@ def pal_encode(pixels):
     return bytes([len(pal)]) + pal.astype("<u2").tobytes() + out.tobytes()
 
 
+def split_rect(x, y, w, h):
+    """The rectangle as blocks of rows that fit into one protocol frame."""
+    rows = max(1, (mh.MAX_PAYLOAD - 8) // (2 * w))
+    return [(x, y0, w, min(rows, y + h - y0)) for y0 in range(y, y + h, rows)]
+
+
+def encode_block(frame, block, use_pal):
+    """Command and payload that show a block of the frame, in the shortest
+    encoding the display knows (BLIT_PAL needs firmware 0.3.3)."""
+    x, y, w, h = block
+    flat = np.ascontiguousarray(frame[y:y + h, x:x + w]).reshape(-1)
+    # BLIT_PAL beats BLIT_RLE on all but contrived pictures
+    cmd, data = ((mh.CMD_BLIT_PAL, pal_encode(flat)) if use_pal
+                 else (mh.CMD_BLIT_RLE, rle_encode(flat)))
+    if len(data) >= 2 * flat.size:
+        cmd, data = mh.CMD_BLIT, flat.astype("<u2").tobytes()
+    return cmd, struct.pack("<4H", *block) + data
+
+
 def send_rect(dev, frame, x, y, w, h, between=None):
-    """Sends one rectangle of frame; returns the bytes sent. Splits it into
-    row blocks that fit into one protocol frame and sends each in the
-    shortest encoding the display knows (BLIT_PAL needs firmware 0.3.3)."""
+    """Sends one rectangle of frame, calls between() after each of its
+    blocks and returns the bytes sent."""
     sent = 0
-    rows_per = max(1, (mh.MAX_PAYLOAD - 8) // (2 * w))
-    use_pal = getattr(dev, "pal", False)
-    for r0 in range(y, y + h, rows_per):
-        n = min(rows_per, y + h - r0)
-        flat = np.ascontiguousarray(frame[r0:r0 + n, x:x + w]).reshape(-1)
-        head = struct.pack("<4H", x, r0, w, n)
-        # BLIT_PAL beats BLIT_RLE on all but contrived pictures
-        cmd, data = ((mh.CMD_BLIT_PAL, pal_encode(flat)) if use_pal
-                     else (mh.CMD_BLIT_RLE, rle_encode(flat)))
-        if len(data) >= 2 * flat.size:
-            cmd, data = mh.CMD_BLIT, flat.astype("<u2").tobytes()
-        dev.request(cmd, head + data)
-        sent += len(data) + 8
+    for block in split_rect(x, y, w, h):
+        cmd, payload = encode_block(frame, block, getattr(dev, "pal", False))
+        dev.request(cmd, payload)
+        sent += len(payload)
         if between:
             between()
     return sent
@@ -644,6 +654,16 @@ def open_display(port):
     return dev, name
 
 
+def memory_mb():
+    """Resident memory of this process, 0 if the system has no /proc."""
+    try:
+        with open("/proc/self/statm") as f:
+            pages = int(f.read().split()[1])
+    except OSError:
+        return 0.0
+    return pages * os.sysconf("SC_PAGE_SIZE") / 2 ** 20
+
+
 def show_screen(args, cal, connected, should_stop):
     """Opens the display, the Xvfb file and the pointer and shows the X
     screen until something fails, Xvfb has a new file or should_stop() says
@@ -840,9 +860,14 @@ def cmd_calibrate(args):
         dev.close()
 
 
+def cmd_bench(args):
+    import mel007_bench         # the service does not need it
+    return mel007_bench.main(args)
+
+
 def make_parser():
     p = argparse.ArgumentParser(description="MEL007 display as KlipperScreen screen")
-    p.add_argument("command", choices=("run", "calibrate", "pattern"))
+    p.add_argument("command", choices=("run", "calibrate", "pattern", "bench"))
     p.add_argument("--port", default="/dev/mel007",
                    help="serial port of the display (USB: /dev/ttyACM0)")
     p.add_argument("--fbdir", default="/run/mel007", help="Xvfb -fbdir directory")
@@ -854,14 +879,19 @@ def make_parser():
     p.add_argument("--rotate", type=int, choices=ROTATIONS, default=0,
                    help="turn the picture clockwise by this many degrees; 90 "
                         "and 270 need a portrait X screen (320x480)")
+    bench = p.add_argument_group("only for bench")
+    bench.add_argument("--quick", action="store_true",
+                       help="fewer repetitions: about 15 s instead of up to a minute")
+    bench.add_argument("--json", metavar="FILE", help="write the results into this file")
+    bench.add_argument("--compare", metavar="FILE",
+                       help="show the results next to those in this file (from --json)")
     return p
 
 
 def main(argv=None):
     args = make_parser().parse_args(argv)
-    {"run": run_service, "calibrate": cmd_calibrate,
-     "pattern": cmd_pattern}[args.command](args)
-    return 0
+    return {"run": run_service, "calibrate": cmd_calibrate, "pattern": cmd_pattern,
+            "bench": cmd_bench}[args.command](args) or 0
 
 
 if __name__ == "__main__":
