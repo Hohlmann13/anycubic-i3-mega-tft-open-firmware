@@ -377,6 +377,27 @@ class CommandTest(FirmwareTest):
         self.assertPing(result.answers[2].raw, 0x20)
         np.testing.assert_array_equal(result.picture, 0x1234)
 
+    def test_uart_has_no_flow_control(self):
+        """Of the frames that docs/protocol.md recommends for J1 nothing gets
+        lost. When a larger one loses bytes, the next PING says so, once."""
+        short = one_color(320, 900)
+        self.assertLess(len(short), 1000)
+        flat = [one_color(31, dots) for dots in (900, 1200, 1500, 2000, 4000)]
+        for timing, crystal, frames in (("calibrated", 1, flat + [short]),
+                                        ("pessimistic", 1, flat + [short]),
+                                        ("pessimistic", 0, [short])):
+            with self.subTest(timing=timing, crystal=crystal):
+                result = self.simulate(frames + [PING], "uart", timing, crystal=crystal)
+                self.assertEqual([got.status for got in result.answers], [0] * (len(frames) + 1))
+                self.assertPing(result.answers[-1].raw, 0x20 | crystal)
+        lost, first, second, filled = self.simulate(
+            [chipsim.Request(one_color(320, 4000), timeout_ms=500), PING, PING, CLEAR],
+            "uart").answers
+        self.assertEqual(lost.raw, b"")
+        self.assertPing(first.raw, 0x23)
+        self.assertPing(second.raw, 0x21)
+        self.assertEqual(filled.picture_crc, chipsim.picture_crc(testpics.solid(0)))
+
     def test_bootloader_command(self):
         for model, payload in ("pc", b""), ("uart", b""), ("pc", bytes(64)):
             result = self.simulate([frame(mh.CMD_BOOTLOADER, payload),
