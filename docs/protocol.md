@@ -78,7 +78,7 @@ with a slow flash). The frame then stays
 incomplete and gets no answer, and the next PING says so in bit 1. Sending the
 same frame again does not help. So over J1
 
-* a BLIT_RLE or BLIT_PAL should cover at most 15,000 pixels (480 × 31), or the
+* a BLIT_RLE or BLIT_PAL should cover at most 14,000 pixels (480 × 29), or the
   whole frame should have at most 1000 bytes;
 * without the crystal (PING bit 0 is 0) no frame should have more than 1000
   bytes: the chip runs at less than half the speed then.
