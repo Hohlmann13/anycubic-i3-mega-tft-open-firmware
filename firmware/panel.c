@@ -43,6 +43,7 @@ static void bus_write(uint16_t d)
     uint32_t b = BUS_B_IDLE | (d & BUS_B_DATA);
     GPIO_DOUT(PORTA) = d;
     GPIO_DOUT(PORTB) = b & ~BUS_B_WR;
+    WR_HOLD();
     GPIO_DOUT(PORTB) = b;
 }
 
@@ -64,6 +65,7 @@ void panel_cmd(uint8_t c)
 {
     GPIO_DOUT(PORTC) = BUS_C_IDLE & ~(BUS_C_CS | BUS_C_RS);
     bus_write(c);
+    WR_HOLD();
     GPIO_DOUT(PORTC) = BUS_C_IDLE & ~BUS_C_CS;
 }
 
@@ -115,6 +117,7 @@ void panel_repeat(uint16_t color, uint32_t n)
     GPIO_DOUT(PORTA) = color;
     while (n--) {
         *pb = lo;
+        WR_HOLD();
         *pb = b;
     }
 }
@@ -131,6 +134,7 @@ void panel_fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
     GPIO_DOUT(PORTA) = color;
     while (n--) {
         GPIO_DOUT(PORTB) = b & ~BUS_B_WR;
+        WR_HOLD();
         GPIO_DOUT(PORTB) = b;
     }
     panel_end();

@@ -194,16 +194,12 @@ class PictureTest(FirmwareTest):
             ("raw", "pi", "calibrated"), ("raw", "uart", "calibrated"),
             ("raw", "pc", "no waits")]
 
-    # Limits for the panel bus in CPU cycles of 20.8 ns. The controller of the
-    # panel is unknown, so no data sheet allows less. They have to hold without
-    # any wait states, which is faster than the chip can be.
+    # Limits for the panel bus in CPU cycles of 20.8 ns, see WR_HOLD() in
+    # panel.h. The controller of the panel is unknown, so no data sheet allows
+    # less. They have to hold without any wait states, which is faster than the
+    # chip can be.
     LIMITS = {"low": 3, "high": 2, "period": 5, "setup": 3, "hold": 3,
               "select_setup": 3, "select_hold": 3}
-    # These loops do not reach the limit on their own: WR is low, and the data
-    # lines are stable before it rises, for two cycles. Only the wait state of
-    # the GPIO makes it three on the chip (tools/chipsim/README.md, "Timing").
-    # Whoever changes that code also takes it out of this list.
-    TWO_CYCLES = {"commands", "start screen", "FILL", "TEXT"}
 
     @classmethod
     def setUpClass(cls):
@@ -259,7 +255,7 @@ class PictureTest(FirmwareTest):
             display.fb[y[0], x[0]])
 
     def test_bus_timing(self):
-        for timing, two_cycles in ("calibrated", set()), ("no waits", self.TWO_CYCLES):
+        for timing in "calibrated", "no waits":
             with self.subTest(timing):
                 shortest = self.shortest_times(timing)
                 self.assertLessEqual({"commands", "start screen", "FILL", "TEXT", "BLIT",
@@ -267,9 +263,7 @@ class PictureTest(FirmwareTest):
                 too_short = {what for what, times in shortest.items()
                              for field, limit in self.LIMITS.items()
                              if getattr(times, field) < limit}
-                self.assertEqual(too_short, two_cycles, shortest)
-                for what in too_short:
-                    self.assertGreaterEqual(min(shortest[what].low, shortest[what].setup), 2)
+                self.assertEqual(too_short, set(), shortest)
 
     def shortest_times(self, timing):
         """{what the firmware writes to the panel: BusTiming}"""

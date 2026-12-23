@@ -21,6 +21,18 @@
 #define BUS_C_CS   (1u << 7)
 #define BUS_C_IDLE 0xFFFFu
 
+/* Goes between WR low and WR high, and between WR high and a change of RS:
+ * keeps WR low, the data lines stable before the rising edge, and RS stable
+ * after it for at least 3 CPU cycles (62 ns) each. Without it the compiler
+ * gets down to 2. The panel's controller is unknown, so no data sheet tells
+ * how short is too short. The bootloader (NO_IRQ_VECTORS) goes without: its
+ * image must not change. */
+#ifdef NO_IRQ_VECTORS
+#define WR_HOLD()  ((void)0)
+#else
+#define WR_HOLD()  __asm__ volatile ("nop")
+#endif
+
 void delay_ms(uint32_t ms);
 
 void panel_gpio_init(void);
@@ -41,6 +53,7 @@ static inline void panel_pixel(uint16_t color)
     uint32_t b = BUS_B_IDLE | (color & BUS_B_DATA);
     GPIO_DOUT(PORTA) = color;   /* DMASK keeps PA0-3 and PA12 untouched */
     GPIO_DOUT(PORTB) = b & ~BUS_B_WR;
+    WR_HOLD();
     GPIO_DOUT(PORTB) = b;
 }
 
