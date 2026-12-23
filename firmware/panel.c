@@ -108,18 +108,33 @@ void panel_window(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
     panel_cmd(0x2C);
 }
 
-/* n pixels of one colour: the data lines stay, only WR pulses. */
+static inline __attribute__((always_inline)) void wr_pulse(uint32_t b)
+{
+    GPIO_DOUT(PORTB) = b & ~BUS_B_WR;
+    WR_HOLD();
+    GPIO_DOUT(PORTB) = b;
+}
+
+/* n pixels of one colour: the data lines stay, only WR pulses. b is what
+ * port B gets, with WR high. */
+static inline __attribute__((always_inline)) void wr_pulses(uint32_t b, uint32_t n)
+{
+#ifndef NO_IRQ_VECTORS          /* the bootloader's image must not change */
+    /* Without the counting in between, WR is low for 3 and high for 2 CPU
+     * cycles: 104 ns per pixel, longer with the wait states of the GPIO. */
+    for (; n >= 8; n -= 8) {
+        wr_pulse(b); wr_pulse(b); wr_pulse(b); wr_pulse(b);
+        wr_pulse(b); wr_pulse(b); wr_pulse(b); wr_pulse(b);
+    }
+#endif
+    while (n--)
+        wr_pulse(b);
+}
+
 void panel_run(uint16_t color, uint32_t n)
 {
-    volatile uint32_t *pb = &GPIO_DOUT(PORTB);
-    uint32_t b = BUS_B_IDLE | (color & BUS_B_DATA), lo = b & ~BUS_B_WR;
-
     GPIO_DOUT(PORTA) = color;
-    while (n--) {
-        *pb = lo;
-        WR_HOLD();
-        *pb = b;
-    }
+    wr_pulses(BUS_B_IDLE | (color & BUS_B_DATA), n);
 }
 
 void panel_fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
@@ -132,11 +147,7 @@ void panel_fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
         return;
     panel_window(x, y, w, h);
     GPIO_DOUT(PORTA) = color;
-    while (n--) {
-        GPIO_DOUT(PORTB) = b & ~BUS_B_WR;
-        WR_HOLD();
-        GPIO_DOUT(PORTB) = b;
-    }
+    wr_pulses(b, n);
     panel_end();
 }
 

@@ -101,6 +101,12 @@ def text(x, y, scale, string, color=WHITE, background=0):
                  struct.pack("<HHBHH", x, y, scale, color, background) + string)
 
 
+def pixels_of(request):
+    """How many pixels a frame with a rectangle draws."""
+    _, _, w, h = struct.unpack_from("<4H", request, 4)
+    return w * h
+
+
 def describe(request):
     """A frame in words, for messages."""
     name = NAMES.get(request[1], "command %02X" % request[1])
@@ -221,10 +227,15 @@ class PictureTest(FirmwareTest):
             + sum(chipsim.bridge_frames(pictures, encoding), [])
 
     def test_pictures_are_exact(self):
+        start = self.simulate([]).pixels
         for run, result in self.results.items():
             with self.subTest(run):
                 self.assertSound(result)
                 self.check(self.frames[run[0]], result, *run[1:])
+                # Pixels that are too many start again at the top of the
+                # rectangle, where the picture does not always show them.
+                self.assertEqual(result.pixels - start,
+                                 sum(pixels_of(request) for request, _ in self.frames[run[0]]))
                 # 0x02 would be a receive overflow, 0x08 is the USB host
                 self.assertPing(result.answers[-1].raw, 0x21 if run[1] == "uart" else 0x29)
 
@@ -364,9 +375,16 @@ class CommandTest(FirmwareTest):
         np.testing.assert_array_equal(result.picture, expected)
         self.assertEqual(result.answers[1].payload, struct.pack("<H", 124))
 
+    def test_fill_draws_each_pixel_once(self):
+        # the picture would not show pixels that are too many
+        fills = [fill(3, 5, w, h, RED) for h in (1, 2) for w in range(1, 21)] + [CLEAR]
+        start = self.simulate([]).pixels
+        self.assertEqual(self.simulate(fills).pixels - start, sum(map(pixels_of, fills)))
+
     def test_fill_is_not_slower(self):
-        # 43 to 44 ms on the display (docs/protocol.md, "Measurements")
-        self.assertLess(self.simulate([CLEAR]).answers[0].ms, 45)
+        # 25 ms simulated; up to 0.4.0 it was 42 ms, like on the display
+        # (docs/protocol.md, "Measurements", and test_chipsim.py)
+        self.assertLess(self.simulate([CLEAR]).answers[0].ms, 28)
 
     def test_without_crystal(self):
         # only the UART works then, from the RC oscillator

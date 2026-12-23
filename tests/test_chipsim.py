@@ -395,6 +395,16 @@ class ArithmeticTest(unittest.TestCase):
             with self.subTest(timing=timing):
                 self.assertAlmostEqual(run(loop, timing=timing).ms * 22118.4, cycles, delta=15)
 
+    def test_fill_as_measured(self):
+        """The loop of FILL in firmware 0.3 to 0.4.0, which took 41 to 42 ms
+        for the whole screen on the display (without the way there and back)."""
+        code = [0x4A01, 0xBF00, 0xBF00, 0xE001] + halves(0x50004088)    # r2 = port C
+        code += [0x247D, 0x00E4, 0x2300, 0x2500]                        # 1000 pixels
+        code += [0x3C01, 0x6013, 0x6015, 0x2C00, 0xD1FA]    # subs, str, str, cmp, bne
+        cycles = run(code + STOP, timing="calibrated").ms * 22118.4 / 1000
+        self.assertGreater(480 * 320 * cycles / 48000, 41)
+        self.assertLess(480 * 320 * cycles / 48000, 42)
+
 
 class FramesTest(unittest.TestCase):
     def test_unknown_encoding(self):
