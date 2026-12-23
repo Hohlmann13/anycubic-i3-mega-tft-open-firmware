@@ -46,6 +46,10 @@ class FakeClock:
 
     time = monotonic
 
+    def process_time(self):
+        """A program that computes for a tenth of the time."""
+        return self.now / 10
+
     def sleep(self, seconds):
         self.now += seconds
 

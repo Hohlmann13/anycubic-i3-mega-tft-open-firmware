@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -25,6 +26,7 @@ for _d in ("tools", "pi", "tests"):
     sys.path.insert(0, os.path.join(ROOT, _d))
 
 import mel007_host as mh        # noqa: E402
+import mel007_record as record  # noqa: E402
 import mel007_screen as ms      # noqa: E402
 import test_mel007_screen as base  # noqa: E402
 from mel007_sim import Mel007Sim  # noqa: E402
@@ -774,6 +776,7 @@ class ReconnectTest(LineTest):
         """Nothing stays open or pressed."""
         self.assertFalse(any(p.is_open for p in self.line.ports))
         self.assertTrue(all(fb.f.closed for fb in self.framebuffers))
+        self.assertFalse([t for t in threading.enumerate() if "mel007" in t.name])
         self.assertEqual(self.x.connections, [])
         self.assertFalse(self.x.pressed)
 
@@ -1010,6 +1013,7 @@ class ReconnectTest(LineTest):
         """Ends after the piece on its way, 64 KB or 1.1 s over J1."""
         self.clock.after(1, lambda: self.draw(self.noise(1)))
         self.assertLess(self.run_until_sigterm(1.3), 1.2)
+        self.assertRegex(self.logs[-1], "^stats .* updates=1 ")
         self.start_x(self.noise(2))             # and during the first one
         self.assertLess(self.run_until_sigterm(0.3), 1.2)
         self.assertNotIn("retrying", " ".join(self.logs))
@@ -1047,6 +1051,102 @@ class ReconnectTest(LineTest):
             self.run_bridge(12)
         self.assert_shown()
         self.assertEqual(self.logs.count("python3-xlib missing, using xdotool"), 1)
+
+    def test_one_thread(self):
+        """A second one encodes the picture, but not with --one-thread."""
+        threads, encode = set(), ms.encode_block
+
+        def recorded(*args, **options):
+            threads.add(threading.current_thread().name)
+            return encode(*args, **options)
+
+        with mock.patch.object(ms, "encode_block", recorded):
+            self.run_bridge(3)
+            self.assertEqual(threads, {"mel007-encoder_0"})
+            threads.clear()
+            self.run_bridge(3, "--one-thread")
+            self.assertEqual(threads, {threading.current_thread().name})
+        self.assert_shown()
+
+    # ---- statistics and debugging ----
+
+    def statistics(self):
+        """The values of each "stats" line."""
+        lines = [line for line in self.logs if line.startswith("stats ")]
+        for line in lines:
+            self.assertIsNone(record.BRIDGE_ERROR.search(line))
+        return [{name: float(value) for name, value in
+                 (item.split("=") for item in line.split()[1:])} for line in lines]
+
+    def test_statistics(self):
+        """A line every 6 s if anything happened, and one at the end."""
+        self.clock.after(1, lambda: self.draw(self.page(1)))
+        self.tap(7)
+        self.clock.after(20, lambda: self.draw(self.page(2)))
+        self.run_bridge(22, "--stats", "0.1")
+        first, second, last = self.statistics()
+        self.assertEqual(list(first), [
+            "minutes", "updates", "kb", "update_ms", "update_max_ms", "polls", "poll_ms",
+            "taps", "errors", "reconnects", "cpu", "rss_mb"])
+        self.assertEqual([s["updates"] for s in (first, second, last)], [2, 0, 1])
+        self.assertEqual([s["taps"] for s in (first, second, last)], [0, 1, 0])
+        self.assertEqual({s["errors"] + s["reconnects"] for s in (first, second, last)}, {0})
+        self.assertAlmostEqual(first["minutes"], 0.1, delta=0.01)
+        # nothing happened from 12 to 18 s: no line, and this time does not count
+        self.assertAlmostEqual(last["minutes"], 4 / 60, delta=0.02)
+        self.assertAlmostEqual(first["cpu"], 10, delta=0.1)
+        self.assertGreater(first["update_max_ms"], first["update_ms"])
+        self.assertEqual((second["update_ms"], second["update_max_ms"]), (0, 0))
+        self.assertAlmostEqual(last["update_ms"], 1000 * last["kb"] / 60, delta=5)
+        self.assertGreater(second["polls"], 200)
+        self.assertAlmostEqual(second["poll_ms"], 0.3, delta=0.1)
+
+    def test_statistics_of_a_broken_connection(self):
+        """Its line comes at its end, not with every attempt after it. Each
+        error counts once, like in the log."""
+        self.clock.after(self.BREAK, self.unplug)
+        self.clock.after(self.REPAIR, self.plug)
+        self.run_bridge(self.REPAIR + 3)
+        first, second = self.statistics()
+        self.assertEqual((first["errors"], first["reconnects"]), (1, 0))
+        self.assertAlmostEqual(first["minutes"], self.BREAK / 60, delta=0.02)
+        self.assertEqual((second["errors"], second["reconnects"]), (1, 1))
+        self.assertAlmostEqual(second["minutes"], self.REPAIR / 60, delta=0.02)
+        self.assertEqual((first["updates"], second["updates"]), (1, 1))
+
+    def test_no_statistics(self):
+        self.run_bridge(10, "--stats", "0")
+        self.assertEqual(self.statistics(), [])
+        self.logs.clear()
+        self.sim._blit = lambda *args: 3            # no picture ever arrives
+        self.run_bridge(10, "--stats", "0.05")
+        self.assertEqual(self.statistics(), [])
+
+    def test_debug(self):
+        def lines():
+            return [line for line in self.logs if line.startswith(("update ", "touch "))]
+
+        def draw():
+            self.draw(self.page(1))
+            changed = self.picture.copy()
+            changed[10:20, 30:70] ^= 1
+            changed[200:230, 300:400] ^= 1
+            self.clock.after(1, lambda: self.draw(changed))
+
+        self.clock.after(1, draw)
+        self.tap(3)
+        self.run_bridge(4)
+        self.assertEqual(lines(), [])
+        self.start_x(ms.test_pattern())
+        self.clock.after(1, draw)
+        self.tap(3)
+        self.run_bridge(4, "--debug")
+        x, y = ms.Calibration().apply(2000, 2000)
+        found = lines()
+        self.assertEqual(len(found), 5)
+        self.assertRegex(found[0], r"^update 480x320\+0\+0: \d+ bytes in \d+ ms$")
+        self.assertRegex(found[2], r"^update 40x10\+30\+10 100x30\+300\+200: \d+ bytes in")
+        self.assertEqual(found[3:], ["touch down %d,%d" % (x, y), "touch up %d,%d" % (x, y)])
 
     def test_anything_at_any_time(self):
         """Faults on top of each other. No matter what happened: once all is
