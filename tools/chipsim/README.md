@@ -39,8 +39,9 @@ result.picture                  # what the panel shows, uint16 (320, 480)
 `model` is the computer at the other end: `pc` and `pi` (a Raspberry Pi 3)
 over USB, `uart` over J1. The options of the class `Options` in `ChipSim.cs`
 can be given as well, for example `crystal=0` for a board whose crystal does
-not start. `chipsim.Request` puts a finger on the screen or sets another
-timeout, `chipsim.profile()` tells which functions the time goes to.
+not start, or `slow_clock=15000` for a watchdog that is 50 % too fast.
+`chipsim.Request` puts a finger on the screen or sets another timeout,
+`chipsim.profile()` tells which functions the time goes to.
 
 ## What it is strict about
 
@@ -54,11 +55,12 @@ The run ends with an error that names the address and the program counter at
   a register: better an error than a value the real chip would never deliver.
 
 Some things do not end the run but are in the result: writes to
-write-protected registers, which the chip ignores (`ignored_writes`), what
-must not happen on the panel bus, like data lines that change while WR is low
-(`violations`), windows for pixels that do not lie on the panel
-(`bad_windows`), and bytes that the UART lost (`uart_overruns`). The SRAM starts
-with random content, as after power-on, `stack_low` is the lowest stack
+write-protected registers, which the chip ignores (`ignored_writes`), or would
+have ignored if an interrupt had come while the firmware unlocked them
+(`risky_writes`), what must not happen on the panel bus, like data lines that
+change while WR is low (`violations`), windows for pixels that do not lie on the
+panel (`bad_windows`), and bytes that the UART lost (`uart_overruns`). The SRAM
+starts with random content, as after power-on, `stack_low` is the lowest stack
 pointer of the run, `blocked` is the longest time in which an interrupt had to
 wait, in cycles, and `ports` tells how the pins are set up at the end.
 
@@ -80,6 +82,27 @@ For the panel bus the result has the shortest times in CPU cycles (48 MHz, so
 low, WR high, WR period, data lines stable before the rising edge (`setup`) and
 after it (`hold`), RS and CS stable before the falling edge (`select_setup`) and
 after the rising one (`select_hold`).
+
+A HardFault ends the run as well. With `hard_fault=1` it starts its handler, as
+in the chip, and is noted in `faults`; another one in there locks the CPU up
+until the NMI or a reset.
+
+## Resets
+
+The firmware and the watchdog can reset the chip. Then all peripherals and the
+CPU start again, the SRAM keeps its content, and a host on USB notices that the
+display is gone, sets it up again and goes on with its next request; the one
+before is lost. `resets` lists when it happened, who it was, what starts, and
+whether the watchdog was still counting. If that is the bootloader (the firmware
+asked for it, or the watchdog did it with `cbs=0`), the run ends there.
+
+`slow_clock` is the frequency of the watchdog's oscillator in Hz. A higher one
+makes tests shorter, with 0 it never starts.
+
+The register NMI_SEL makes an interrupt the NMI, as the chip's manual says. A
+header for the whole chip family also has a write-protected enable bit in there.
+With `nmi=2` the NMI only works if that is set; with `nmi=0` it never works, so
+that only the ordinary interrupt and the reset are left.
 
 ## Timing
 
@@ -142,8 +165,8 @@ model is up to that time too slow.
   needs between two conversions.
 * **How the buzzer sounds.** The result only has the tones at its pin.
 * **Reading and programming the flash**, and with it the bootloader and
-  updates; watchdog, timers, power-down, code in the SRAM; of the PWM all but
-  channel 0 in auto-reload mode.
+  updates; timers, power-down, code in the SRAM; of the PWM all but channel 0
+  in auto-reload mode.
 * Tolerances: oscillators, temperature, supply voltage, start-up times.
 
 ## Files

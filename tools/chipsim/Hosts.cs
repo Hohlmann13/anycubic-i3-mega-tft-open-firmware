@@ -104,6 +104,21 @@ abstract class Host
 
     public virtual void UartReceive(byte value) { }
 
+    /* The display has restarted. Over the UART nobody notices. */
+    public virtual void Unplugged() { }
+
+    /* False from then on until the host has set the display up again, which it
+     * does before the next request. */
+    protected virtual bool IsConnected
+    {
+        get { return true; }
+    }
+
+    protected virtual IEnumerable<double> Connect()
+    {
+        yield break;
+    }
+
     protected abstract IEnumerable<double> Send(byte[] data);
 
     protected void Received(params byte[] data)
@@ -125,6 +140,9 @@ abstract class Host
         while (!MayStart())
             yield return 1000;
         foreach (Request request in requests) {
+            if (!IsConnected)
+                foreach (double wait in Connect())
+                    yield return wait;
             Touch touch = Chip.Board.Touch;
             touch.Pressed = request.Pressed;
             touch.Position[0] = request.TouchA / 4095.0;
@@ -140,7 +158,7 @@ abstract class Host
             answer.Sent = lastByte = Time;
             while (!(answer.Complete = HasWholeFrame(answer.Data))) {
                 double left = lastByte + request.TimeoutMs * 1000 - Time;
-                if (left <= 0)
+                if (left <= 0 || !IsConnected)
                     break;
                 yield return Math.Min(left, 5);         // looks again every 5 us
             }
@@ -205,6 +223,7 @@ class UsbHost : Host
     readonly UsbUnit device;
     readonly Process session, listener;
     uint address;
+    bool configured;                            // the display is set up, the port is there
     bool sendData1, expectData1;                // data toggles of the bulk endpoints
 
     public UsbHost(Chip chip, List<Request> requests) : base(chip, requests)
@@ -222,6 +241,17 @@ class UsbHost : Host
     {
         session.Wake();
         listener.Wake();
+    }
+
+    public override void Unplugged()
+    {
+        configured = false;
+        address = 0;
+    }
+
+    protected override bool IsConnected
+    {
+        get { return configured; }
     }
 
     static double PacketTime(int size)
@@ -251,13 +281,20 @@ class UsbHost : Host
 
     IEnumerable<double> Session()
     {
+        foreach (double wait in Connect())
+            yield return wait;
+        foreach (double wait in Serve())
+            yield return wait;
+    }
+
+    protected override IEnumerable<double> Connect()
+    {
         while (!device.Connected)
             yield return Process.UntilWoken;
         yield return 100000;                    // a hub waits until the plug sits
         foreach (double wait in Enumerate())
             yield return wait;
-        foreach (double wait in Serve())
-            yield return wait;
+        configured = true;
     }
 
     /* ---- control transfers ---- */
@@ -389,11 +426,15 @@ class UsbHost : Host
             for (; copies > 0; copies--) {      // the second one only if our host missed the ACK
                 yield return sent > 0 ? Options.Gap : 0;
                 yield return Pass(size);
+                if (!configured)
+                    yield break;                // the rest of the request is lost
                 handshake = device.Send(address, BulkOut, sendData1, data, sent, size);
                 while (handshake == Handshake.Nak) {
                     Naks++;
                     yield return RetryPause(size);
                     yield return Pass(size);
+                    if (!configured)
+                        yield break;
                     handshake = device.Send(address, BulkOut, sendData1, data, sent, size);
                 }
                 if (handshake != Handshake.Ack)
@@ -440,8 +481,8 @@ class UsbHost : Host
             while (!device.HasPacket(BulkIn))
                 yield return Process.UntilWoken;
             yield return Options.Fetch;
-            if (device.Fetch(address, BulkIn) != Handshake.Ack)
-                continue;                       // the display took it back
+            if (!configured || device.Fetch(address, BulkIn) != Handshake.Ack)
+                continue;                       // the display took it back or restarts
             CheckToggle(expectData1);
             expectData1 = !expectData1;
             Received(device.Packet);

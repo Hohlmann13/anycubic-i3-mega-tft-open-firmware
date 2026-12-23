@@ -11,6 +11,8 @@
 #define REG32(a)        (*(volatile uint32_t *)(a))
 
 /* Global control */
+#define GCR_RSTSRC      REG32(0x50000004)       /* writing 1 clears a bit */
+#define RSTSRC_WDT      (1u << 2)       /* reset by the watchdog */
 #define GCR_IPRSTC2     REG32(0x5000000C)
 #define IPRSTC2_USBD_RST (1u << 27)
 #define IPRSTC2_PWM03_RST (1u << 20)
@@ -18,6 +20,8 @@
 #define GPA_MFP_PWM0    (1u << 12)      /* PA12 */
 #define GCR_GPB_MFP     REG32(0x50000034)
 #define GCR_REGWRPROT   REG32(0x50000100)
+#define INT_NMI_SEL     REG32(0x50000380)       /* IRQ that is the NMI, too */
+#define NMI_SEL_EN      (1u << 8)       /* not in the manual, see main.c */
 
 /* Clock controller */
 #define CLK_PWRCON      REG32(0x50000200)
@@ -29,12 +33,16 @@
 #define CLK_PLLCON      REG32(0x50000220)
 
 #define PWRCON_XTL12M_EN        (1u << 0)
+#define PWRCON_OSC10K_EN        (1u << 3)
 #define CLKSTATUS_XTL12M_STB    (1u << 0)
 #define CLKSTATUS_PLL_STB       (1u << 2)
+#define CLKSTATUS_OSC10K_STB    (1u << 3)
+#define APBCLK_WDT_EN           (1u << 0)
 #define APBCLK_UART1_EN         (1u << 17)
 #define APBCLK_PWM01_EN         (1u << 20)
 #define APBCLK_USBD_EN          (1u << 27)
 #define APBCLK_ADC_EN           (1u << 28)
+#define CLKSEL1_WDT_10K         (3u << 0)
 #define USBD_IRQ                23
 #define PLLCON_48MHZ_FROM_12MHZ 0x0000C22Eu  /* NF 48, NR 3, NO 4 */
 
@@ -90,6 +98,17 @@
 #define PCR_CH0MOD      (1u << 3)       /* auto-reload; a change clears CNR0, CMR0 */
 #define POE_POE0        (1u << 0)
 
+/* Watchdog. All of WTCR is write-protected, see reg_unlock(). */
+#define WDT_WTCR        REG32(0x40004000)
+#define WTCR_WTR        (1u << 0)       /* count from 0 again */
+#define WTCR_WTRE       (1u << 1)       /* reset 1024 clocks after the time-out */
+#define WTCR_WTRF       (1u << 2)       /* it did reset the chip; 1 clears it */
+#define WTCR_WTIF       (1u << 3)       /* time-out; 1 clears it */
+#define WTCR_WTIE       (1u << 6)       /* interrupt at the time-out */
+#define WTCR_WTE        (1u << 7)       /* on */
+#define WTCR_2POW16     (6u << 8)       /* time-out after 2^16 clocks */
+#define WDT_IRQ         1
+
 /* Flash memory controller (ISP) */
 #define CLK_AHBCLK      REG32(0x50000204)
 #define AHBCLK_ISP_EN   (1u << 2)
@@ -111,9 +130,12 @@
  * left out of both stacks and survive a system reset. */
 #define BOOT_MAGIC_ADDR REG32(0x20000FF8)
 #define BOOT_MAGIC_STAY 0x4D454C42u     /* "MELB": stay in the bootloader */
+#define HANG_MARK_ADDR  REG32(0x20000FFC)
+#define HANG_MARK       0x474E4148u     /* "HANG": restarted by the watchdog */
 
 /* Cortex-M0 core */
 #define NVIC_ISER       REG32(0xE000E100)
+#define NVIC_ISPR       REG32(0xE000E200)
 #define SYST_CSR        REG32(0xE000E010)
 #define SYST_RVR        REG32(0xE000E014)
 #define SYST_CVR        REG32(0xE000E018)

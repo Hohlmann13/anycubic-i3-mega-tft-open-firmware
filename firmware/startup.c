@@ -28,7 +28,9 @@ int main(void);
 
 void Reset_Handler(void);
 void Default_Handler(void);
+void NMI_Handler(void) __attribute__((weak, alias("Default_Handler")));
 void SysTick_Handler(void) __attribute__((weak, alias("Default_Handler")));
+void WDT_IRQHandler(void) __attribute__((weak, alias("Default_Handler")));
 void UART1_IRQHandler(void) __attribute__((weak, alias("Default_Handler")));
 void USBD_IRQHandler(void) __attribute__((weak, alias("Default_Handler")));
 
@@ -43,12 +45,13 @@ __attribute__((section(".vectors"), used))
 void (*const vectors[])(void) = {
     (void (*)(void))&_estack,
     Reset_Handler,
-    D, D, 0, 0, 0, 0, 0, 0, 0,  /* NMI, HardFault, reserved */
+    NMI_Handler,
+    D, 0, 0, 0, 0, 0, 0, 0,     /* HardFault, reserved */
     D, 0, 0, D,                 /* SVC, reserved, PendSV */
     SysTick_Handler,
 #ifndef NO_IRQ_VECTORS          /* the bootloader runs without interrupts */
     /* IRQ 0-15 */
-    D, D, D, D, D, D, D, D, D, D, D, D, D, UART1_IRQHandler, D, D,
+    D, WDT_IRQHandler, D, D, D, D, D, D, D, D, D, D, D, UART1_IRQHandler, D, D,
     /* IRQ 16-31 */
     D, D, D, D, D, D, D, USBD_IRQHandler, D, D, D, D, D, D, D, D,
 #endif

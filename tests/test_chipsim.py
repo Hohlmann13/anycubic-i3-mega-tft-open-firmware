@@ -62,6 +62,8 @@ def read(address, load=0x6800):     # ldr r0; ldr r0, [r0]; nop; b over the word
 
 UNLOCK = sum((write(0x50000100, key) for key in (0x59, 0x16, 0x88)), [])
 CLKSEL0 = 0x50000210
+RSTSRC, WTCR = 0x50000004, 0x40004000
+RESET_BY_WATCHDOG, RESET_BY_FIRMWARE = 2, 5     # bits of RSTSRC
 
 
 class StrictnessTest(unittest.TestCase):
@@ -125,6 +127,20 @@ class StrictnessTest(unittest.TestCase):
         unlocked = run(UNLOCK + write(CLKSEL0, 0) + STOP)
         self.assertEqual(unlocked.ignored_writes, [])
         self.assertRegex(unlocked.error, "the CPU gets its clock from source 0")
+
+    def test_interrupts_while_unlocking(self):
+        """One between the keys would void them, so it is noted if it could come."""
+        tick = write(0xE000E014, 0xFFFFFF) + write(0xE000E010, 7)       # not before the end
+        off, on, target = [0xB672, 0xBF00], [0xB662, 0xBF00], 0x50000208    # cpsid, cpsie
+        for code, risky in (
+                (UNLOCK, 0), (tick + UNLOCK, 1), (tick + off + UNLOCK, 0),
+                (tick + off + UNLOCK + on, 0), (tick + UNLOCK[:8] + off + UNLOCK[8:], 1),
+                (tick + off + UNLOCK[:16] + on + UNLOCK[16:], 1),
+                (tick + UNLOCK + off + UNLOCK, 0)):
+            result = run(code + write(target, 1) + STOP)
+            self.assertEqual((len(result.risky_writes), result.ignored_writes), (risky, []))
+        # nothing that needs it
+        self.assertEqual(run(tick + UNLOCK + write(target, 1 << 17) + STOP).risky_writes, [])
 
     def test_time_limit(self):
         self.assertStops(FOREVER, "still running after 5 ms", limit_ms=5)
@@ -344,6 +360,144 @@ class PwmTest(unittest.TestCase):
         }.items():
             with self.subTest(message):
                 self.assertRegex(self.play(*steps).error, message)
+
+
+class RestartTest(unittest.TestCase):
+    """The watchdog, resets and what comes after a HardFault."""
+    WATCHDOG_CLOCK = UNLOCK + write(0x50000208, 1)
+    # 2^4 clocks to the time-out, which is 1.6 ms, then 1024 to the reset
+    START, WITH_INTERRUPT = 0x82, 0xC2
+    LOG = [0xC601, 0xBF00]                      # stmia r6!, {r0}
+
+    @staticmethod
+    def stop_after(bit):
+        """For the start of a program: it stops there when it runs again."""
+        return read(RSTSRC) + [31 - bit << 6, 0xD500] + STOP + [0xBF00]     # lsls r0; bpl
+
+    @staticmethod
+    def wait(ms):
+        return load(3, int(ms * 22118.4 / 4)) + [0x3B01, 0xD1FD]    # subs r3, #1; bne
+
+    def assertResets(self, result, *resets):
+        self.assertEqual([tuple(reset[1:]) for reset in result.resets], list(resets))
+
+    def test_watchdog_reset(self):
+        code = self.stop_after(RESET_BY_WATCHDOG) + self.WATCHDOG_CLOCK + write(SRAM, 0x1234)
+        code += write(WTCR, self.START) + FOREVER
+        result = run(code)
+        self.assertRegex(result.error, "0xde00")
+        self.assertResets(result, ("watchdog", "APROM", True))
+        self.assertAlmostEqual(result.resets[0].ms, 104, delta=0.1)
+        self.assertAlmostEqual(result.ms, 104 + 6.3, delta=0.1)     # it lasts 63 clocks
+        self.assertEqual(logged(result, 1), [0x1234])               # the SRAM keeps its content
+        self.assertFalse(result.watchdog_on)
+        # CONFIG0.CBS = 0: the bootloader comes first, that is the end of the run
+        result = run(code, slow_clock=20000, cbs=0)
+        self.assertIsNone(result.error)
+        self.assertResets(result, ("watchdog", "LDROM", True))
+        self.assertAlmostEqual(result.resets[0].ms, 52, delta=0.1)
+        # an oscillator that never starts
+        self.assertRegex(run(code, slow_clock=0).error, "the watchdog gets its clock from source")
+
+    def test_watchdog_register(self):
+        lock, wait = write(0x50000100, 0), self.wait(50)
+        feed, off = write(WTCR, self.START | 1), write(WTCR, 0)
+        start = self.stop_after(RESET_BY_WATCHDOG) + self.WATCHDOG_CLOCK + write(WTCR, self.START)
+        for code, ms, ignored in ((feed, 154, 0), (off, None, 0),
+                                  (lock + feed, 104, 1), (lock + off, 104, 1)):
+            result = run(start + wait + code + FOREVER, limit_ms=300)
+            self.assertEqual([round(reset.ms) for reset in result.resets], [ms] if ms else [])
+            self.assertEqual(len(result.ignored_writes), ignored)
+        locked = run(self.WATCHDOG_CLOCK + lock + write(WTCR, self.START) + FOREVER, limit_ms=300)
+        self.assertEqual((locked.resets, len(locked.ignored_writes)), ([], 1))
+        for value in 0x80, 0x80000082, 0x92:    # without its reset, for debuggers, wake-up
+            self.assertRegex(run(self.WATCHDOG_CLOCK + write(WTCR, value) + STOP).error,
+                             "only modelled with its reset|not modelled")
+
+    def test_watchdog_flags(self):
+        log_control = read(WTCR) + self.LOG
+        time_out = self.wait(5) + log_control
+        code = load(6, SRAM) + self.WATCHDOG_CLOCK + log_control
+        code += write(WTCR, self.START) + time_out + write(WTCR, 0)
+        code += write(WTCR, self.WITH_INTERRUPT) + time_out
+        code += write(WTCR, self.WITH_INTERRUPT | 8) + log_control
+        # only the reset by the watchdog itself leaves its flag, a 1 clears it
+        again = load(6, SRAM + 16) + self.WATCHDOG_CLOCK + log_control
+        again += write(WTCR, 4) + log_control + STOP
+        jump = [0xD500, 0xE000 | len(code) + len(FOREVER) & 0x7FF]      # bpl over b
+        begin = read(RSTSRC) + [31 - RESET_BY_WATCHDOG << 6, 0xBF00] + jump
+        code += FOREVER
+        result = run(begin + code + [0xBF00] * (len(code) % 2) + again)
+        self.assertRegex(result.error, "0xde00")
+        self.assertEqual(logged(result, 6), [0x700, 0x82, 0xCA, 0xC2, 0x704, 0])
+
+    def test_interrupt_as_nmi(self):
+        """It gets through where the interrupt does not."""
+        select, enable = write(0x50000380, 1), write(0xE000E100, 1 << 1)
+        start = [0xB672, 0xBF00] + self.WATCHDOG_CLOCK                  # cpsid i
+        start += write(WTCR, self.WITH_INTERRUPT)
+        nmi, irq = write(SRAM, 2) + STOP + [0xBF00], write(SRAM, 17) + STOP
+        for code, options, handler in (
+                (select + FOREVER, {}, 2), (select + enable + FOREVER, {}, 2),
+                (enable + [0xB662] + FOREVER, {}, 17),                  # cpsie i
+                (select + enable + [0xB662] + FOREVER, {"nmi": 0}, 17),
+                (select + [0xBF00] + STOP, {"hard_fault": 1}, 2)):      # out of a lock-up
+            code = start + code
+            code += [0xBF00] * (len(code) % 2)
+            result = run(code + nmi + irq, limit_ms=50, **options,
+                         vectors={2: len(code), 17: len(code) + len(nmi)})
+            self.assertEqual(logged(result, 1), [handler])
+            self.assertEqual(result.resets, [])
+        for code, options in (enable, {}), (select + enable, {"nmi": 0}):
+            result = run(self.stop_after(RESET_BY_WATCHDOG) + start + code + FOREVER, **options)
+            self.assertResets(result, ("watchdog", "APROM", True))
+
+    def test_enable_bit_of_the_nmi(self):
+        """The manual does not have it, a header for the chip family does."""
+        lock = write(0x50000100, 0)
+        for nmi, value, locked, handler, reads in (
+                (1, 0x101, False, 2, 1), (2, 0x101, False, 2, 0x101),
+                (2, 1, False, 17, 1), (2, 0x101, True, 17, 1), (0, 0x101, False, 17, 1)):
+            code = self.WATCHDOG_CLOCK + write(WTCR, self.WITH_INTERRUPT) + load(6, SRAM)
+            code += (lock if locked else []) + write(0x50000380, value)
+            code += read(0x50000380) + self.LOG + write(0xE000E100, 1 << 1) + FOREVER
+            code += [0xBF00] * (len(code) % 2)
+            handlers = [write(SRAM + 4, number) + STOP + [0xBF00] for number in (2, 17)]
+            result = run(code + sum(handlers, []), limit_ms=50, nmi=nmi,
+                         vectors={2: len(code), 17: len(code) + len(handlers[0])})
+            with self.subTest(nmi=nmi, value=value, locked=locked):
+                self.assertEqual(logged(result, 2), [reads, handler])
+                self.assertEqual(len(result.ignored_writes), 1 if locked else 0)
+
+    def test_hard_fault(self):
+        start = self.stop_after(RESET_BY_WATCHDOG) + load(6, SRAM) + self.WATCHDOG_CLOCK
+        start += write(WTCR, self.START)
+        fault = CODE + 2 * len(start)
+        handler = [0x9806] + self.LOG[:1]       # ldr r0, [sp, #24]: where it happened
+        vectors = {3: len(start) + 2}
+        code = start + STOP + [0xBF00] + handler
+        self.assertRegex(run(code + FOREVER, vectors=vectors).error, "HardFault")
+        result = run(code + FOREVER, vectors=vectors, hard_fault=1, limit_ms=50)
+        self.assertRegex(result.error, "still running")
+        self.assertEqual(len(result.faults), 1)
+        self.assertEqual(logged(result, 1), [fault])
+        # another one in the handler: locked up until the watchdog helps
+        result = run(code + STOP, vectors=vectors, hard_fault=1, limit_ms=300)
+        self.assertResets(result, ("watchdog", "APROM", True))
+        self.assertAlmostEqual(result.resets[0].ms, 104, delta=0.1)
+        self.assertEqual(len(result.faults), 2 + 2)     # and those that end the program
+
+    def test_reset_by_the_firmware(self):
+        code = self.stop_after(RESET_BY_FIRMWARE) + write(SRAM, 0x1234) + write(RSTSRC, 1)
+        result = run(code + write(0xE000ED0C, 0x05FA0004) + FOREVER)
+        self.assertRegex(result.error, "0xde00")
+        self.assertResets(result, ("firmware", "APROM", False))
+        self.assertEqual(logged(result, 1), [0x1234])
+        # who it was adds up until the firmware clears it
+        log = load(6, SRAM) + read(RSTSRC) + self.LOG
+        self.assertEqual(logged(run(log + STOP), 1), [1])
+        self.assertEqual(logged(run(log + write(RSTSRC, 1) + read(RSTSRC) + self.LOG + STOP), 2),
+                         [1, 0])
 
 
 # ---- arithmetic: an independent description in Python integers ----

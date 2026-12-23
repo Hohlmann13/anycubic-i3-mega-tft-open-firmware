@@ -40,6 +40,9 @@ function Build($name, $ld, $sources, $limit, $extra = @()) {
 
 # -O2 comes after -Os and wins: here speed counts, not size.
 Build "mel007" "flash.ld" @("startup.c", "main.c", "clock.c", "panel.c", "usb_cdc.c") 32768 @("-O2")
+# The same with command 0x7F, which makes it hang: only for testing the
+# watchdog, never part of a release.
+Build "mel007_hangtest" "flash.ld" @("startup.c", "main.c", "clock.c", "panel.c", "usb_cdc.c") 32768 @("-O2", "-DHANG_TEST")
 # boot.bin: UART (J1) only, shows a progress bar on the screen.
 Build "boot" "boot.ld" @("startup.c", "boot.c", "clock.c", "panel.c") 4096 @("-DNO_IRQ_VECTORS")
 # boot_usb.bin: UART and USB, the recommended bootloader. -flto makes the

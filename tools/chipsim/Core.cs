@@ -10,6 +10,7 @@ namespace ChipSim
 
 class CoreUnit : Unit
 {
+    public const int Nmi = 2, Fault = 3;
     const int SysTick = 15, FirstIrq = 16;
     const int MainProgram = 4;              // a priority below the four real ones
 
@@ -20,6 +21,7 @@ class CoreUnit : Unit
     uint lines;                 // what the peripherals request right now
     uint pending;               // interrupts that wait for their handler (ISPR)
     uint enabled;
+    bool nmiPending;
     readonly int[] priority = new int[FirstIrq + 32];   // by exception number, 0 = first
 
     public CoreUnit(Chip chip) : base(chip, "the core", 0xE000E000)
@@ -33,7 +35,10 @@ class CoreUnit : Unit
         tickEnabled = tickInterrupt = tickFlag = tickPending = false;
         reload = 0;
         lines = pending = enabled = 0;
+        nmiPending = false;
         Array.Clear(priority, 0, priority.Length);
+        priority[Nmi] = -2;
+        priority[Fault] = -1;
     }
 
     /* ---- interrupts ---- */
@@ -50,20 +55,43 @@ class CoreUnit : Unit
             lines |= bit;
             pending |= bit;
             Chip.Cpu.CheckInterrupts = true;
+            CheckNmi();
         }
+    }
+
+    /* One of the peripheral interrupts is the NMI as well (NMI_SEL), whether it
+     * is enabled or not. */
+    public void CheckNmi()
+    {
+        if ((lines & Chip.Sys.NmiSources) != 0)
+            nmiPending = Chip.Cpu.CheckInterrupts = true;
     }
 
     /* The exception that may interrupt the running one (0 = the main program),
      * or 0. Among equal priorities the lower number wins; an exception never
-     * interrupts another one of the same priority. */
-    public int Next(int running)
+     * interrupts another one of the same priority. PRIMASK holds back
+     * everything but the NMI. */
+    public int Next(int running, bool masked)
+    {
+        if (nmiPending && running != Nmi)
+            return Nmi;
+        return masked ? 0 : First(running, tickPending, pending & enabled);
+    }
+
+    /* Could an interrupt come right now? The NMI does not count: here it only
+     * comes to restart the chip. */
+    public bool MayInterrupt(int running, bool masked)
+    {
+        return !masked && First(running, tickEnabled && tickInterrupt, enabled) != 0;
+    }
+
+    int First(int running, bool tickWaiting, uint waiting)
     {
         int next = 0, best = running == 0 ? MainProgram : priority[running];
-        if (tickPending && priority[SysTick] < best) {
+        if (tickWaiting && priority[SysTick] < best) {
             next = SysTick;
             best = priority[SysTick];
         }
-        uint waiting = pending & enabled;
         for (int number = FirstIrq; waiting != 0; number++, waiting >>= 1)
             if ((waiting & 1) != 0 && priority[number] < best) {
                 next = number;
@@ -75,9 +103,11 @@ class CoreUnit : Unit
     /* The CPU enters the handler. */
     public void Acknowledge(int number)
     {
-        if (number == SysTick)
+        if (number == Nmi)
+            nmiPending = false;
+        else if (number == SysTick)
             tickPending = false;
-        else
+        else if (number >= FirstIrq)
             pending &= ~(1u << number - FirstIrq);
     }
 
@@ -171,7 +201,7 @@ class CoreUnit : Unit
             if (value >> 16 != 0x05FA)
                 throw new ModelError("AIRCR written without its key");
             if ((value & 4) != 0)
-                Chip.SystemReset();
+                Chip.SystemReset(false);
             return;
         case 0xD1C: SetPriorities(8, value); break;
         case 0xD20: SetPriorities(12, value); break;

@@ -25,10 +25,11 @@ class Mel007Sim:
     BEEP_HZ = (100, 5000)
 
     def __init__(self, fw_name="MEL007-FW 0.3", bl_name="MEL007-BL 0.1",
-                 usb=False, touch_script=None, pal=False, tone=False):
+                 usb=False, touch_script=None, pal=False, tone=False, hang=False):
         self.fw_name, self.bl_name, self.usb = fw_name, bl_name, usb
         self.pal = pal                      # firmware knows BLIT_PAL
         self.tone = tone                    # firmware plays BEEP in the background
+        self.hang = hang                    # the watchdog restarted it; the next PING says so
         self.fb = np.zeros((mh.HEIGHT, mh.WIDTH), np.uint16)
         self.aprom = bytearray(b"\xff" * mh.APROM_SIZE)
         self.bootloader = False
@@ -184,7 +185,8 @@ class Mel007Sim:
             self._reply(cmd, self._blit(cmd, p))
         elif cmd == mh.CMD_PING:
             flags = 1 | (8 if self.usb else 0) | (mh.FLAG_PAL if self.pal else 0) \
-                | (mh.FLAG_TONE if self.tone else 0)
+                | (mh.FLAG_TONE if self.tone else 0) | (mh.FLAG_HANG if self.hang else 0)
+            self.hang = False
             self._reply(cmd, ST_OK, self.fw_name.encode() + b"\0" + bytes([flags]))
         elif cmd == mh.CMD_FILL:
             if len(p) != 10:
@@ -222,6 +224,7 @@ class Mel007Sim:
                 return self._reply(cmd, ST_ARGS)
             self._reply(cmd, ST_OK)
             self.bootloader = True
+            self.hang = False               # the next start is an ordinary one
         else:
             self._reply(cmd, ST_UNKNOWN)
 
