@@ -249,7 +249,7 @@ class Cpu
     public long LongestBlocked;         // most cycles in a row in which an interrupt had to wait
     long blockedFrom;
     public bool CheckInterrupts;        // something changed that could let one in
-    public readonly long[] Profile;     // cycles per halfword of flash, if wanted
+    public readonly long[] Profile;     // cycles per halfword of the firmware, if wanted
 
     public Cpu(Chip chip)
     {
@@ -260,8 +260,10 @@ class Cpu
             Profile = new long[Chip.FlashSize / 2];
     }
 
+    /* The memory with the program may be another one now, or changed. */
     public void Reset()
     {
+        Array.Clear(code, 0, code.Length);
         exception = 0;
         masked = LockedUp = CheckInterrupts = false;
         SetStack(chip.Vector(0));
@@ -281,6 +283,15 @@ class Cpu
         pc = target & ~1u;
         fetched = NoWord;
         chip.Now += jumpWait;
+    }
+
+    /* The next instruction is an ISB. */
+    public bool BarrierFollows
+    {
+        get {
+            return chip.HasCode(pc + 2) && chip.FlashHalfword(pc) == 0xF3BF
+                   && chip.FlashHalfword(pc + 2) == 0x8F6F;
+        }
     }
 
     void BranchExchange(uint target)
@@ -305,9 +316,9 @@ class Cpu
     {
         if (address - Chip.SramBase < Chip.SramSize)
             throw new ModelError("code in the SRAM is not modelled");
-        if (address >= Chip.FlashSize)
+        if (!chip.HasCode(address))
             throw new HardFault("jump to " + Chip.Hex(address) + ", where no code is");
-        uint next = address + 2 < Chip.FlashSize ? chip.FlashHalfword(address + 2) : 0;
+        uint next = chip.HasCode(address + 2) ? chip.FlashHalfword(address + 2) : 0;
         return code[address >> 1] = Decoder.Decode(address, chip.FlashHalfword(address), next);
     }
 
@@ -674,7 +685,7 @@ class Cpu
             throw new HardFault("instruction 0x" + i.Imm.ToString("x4")
                                 + " is undefined or not modelled");
         }
-        if (Profile != null)
+        if (Profile != null && !chip.InLdrom)
             Profile[address >> 1] += chip.Now - start;
     }
 

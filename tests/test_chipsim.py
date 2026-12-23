@@ -14,6 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools", "chipsim"))
 
 import chipsim  # noqa: E402
+import live     # noqa: E402
 
 SRAM, SRAM_END = 0x20000000, 0x20001000
 CODE = 0xC0                         # the program starts after the vectors
@@ -29,14 +30,17 @@ def setUpModule():
         raise unittest.SkipTest(reason)
 
 
-def run(code, table=b"", timing="no waits", vectors=None, requests=(), **options):
-    """Runs halfwords of Thumb code from the reset on. table comes after it;
-    vectors are {number: index of the first halfword of a handler}."""
+def image(code, vectors=None):
     addresses = [SRAM_END, CODE | 1] + [0] * 46
     for number, index in (vectors or {}).items():
         addresses[number] = CODE + 2 * index | 1
-    image = struct.pack("<48I", *addresses) + struct.pack("<%dH" % len(code), *code) + table
-    return chipsim.run(image, requests, timing=timing, **options)
+    return struct.pack("<48I", *addresses) + struct.pack("<%dH" % len(code), *code)
+
+
+def run(code, table=b"", timing="no waits", vectors=None, requests=(), **options):
+    """Runs halfwords of Thumb code from the reset on. table comes after it;
+    vectors are {number: index of the first halfword of a handler}."""
+    return chipsim.run(image(code, vectors) + table, requests, timing=timing, **options)
 
 
 def logged(result, count):
@@ -627,6 +631,143 @@ def arithmetic_cases():
             taken = holds(*(bool(flags >> bit & 1) for bit in (31, 30, 29, 28)))
             after = flags if taken else with_new_flags(lambda a, b, c: (0,), 0, 0, flags)[1]
             yield (name, [0xD000 | number << 8, 0x2000], 7, 0, flags, 7 if taken else 0, after)
+
+
+ISPCON, ISPADR, ISPDAT, ISPCMD, ISPTRG = range(0x5000C000, 0x5000C014, 4)
+READ, PROGRAM, ERASE = 0x00, 0x21, 0x22
+ISPEN, BS, ISPFF = 1, 2, 0x40                   # bits of ISPCON
+FLASH_CLOCK = write(0x50000204, 5)
+RESET = write(0xE000ED0C, 0x05FA0004)
+ISB, DSB = [0xF3BF, 0x8F6F], [0xF3BF, 0x8F4F]
+
+
+def flash(command, address, data=0, barrier=ISB):
+    trigger = [0x4802, 0x4903, 0x6001] + barrier + [0xE003]     # like write()
+    return (write(ISPADR, address) + write(ISPDAT, data) + write(ISPCMD, command)
+            + trigger + halves(ISPTRG) + halves(1))
+
+
+class FlashTest(unittest.TestCase):
+    """The flash controller, for a program in the LDROM and for one in the APROM."""
+    START = UNLOCK + FLASH_CLOCK + write(ISPCON, ISPEN)
+    LOG = [0xC601, 0xBF00]                      # stmia r6!, {r0}
+    FIRMWARE = image(FOREVER) + bytes(1024)
+
+    def boot(self, code, **options):
+        return chipsim.run(self.FIRMWARE, (), timing="no waits", cbs=0,
+                           bootloader=image(code), **options)
+
+    def test_operations(self):
+        code = load(6, SRAM) + self.START + flash(ERASE, 0x200)
+        code += flash(PROGRAM, 0x204, 0xFFFF1234) + flash(PROGRAM, 0x204, 0x5678FFFF)
+        for address in 0x200, 0x204, 0x400, 0x00100004:
+            code += flash(READ, address) + read(ISPDAT) + self.LOG
+        result = self.boot(code + read(ISPCON) + self.LOG + STOP, erase_ms=30, write_us=100)
+        self.assertRegex(result.error, "0xde00")
+        # erased; a word written twice has the zeros of both; CODE is where the bootloader starts
+        self.assertEqual(logged(result, 5), [0xFFFFFFFF, 0x56781234, 0, CODE | 1, ISPEN])
+        page = b"\xff" * 4 + struct.pack("<I", 0x56781234) + b"\xff" * 504
+        whole = self.FIRMWARE[:0x200] + page + self.FIRMWARE[0x400:]
+        self.assertEqual(result.aprom, whole.ljust(0x8000, b"\xff"))
+        erase, *writes = result.flash_changes
+        self.assertEqual([change[1:] for change in result.flash_changes],
+                         [("erase", 0x200), ("write", 0x204), ("write", 0x204)])
+        self.assertAlmostEqual(writes[0].ms - erase.ms, 30, delta=0.01)
+        self.assertAlmostEqual(writes[1].ms - writes[0].ms, 0.1, delta=0.01)
+
+    def test_bad_word(self):
+        """One bit of it does not become 0."""
+        code = self.START + flash(ERASE, 0x200)
+        for address in 0x200, 0x204, 0x208:
+            code += flash(PROGRAM, address, 0x20000FF3)
+        result = self.boot(code + STOP, bad_word=0x204)
+        self.assertRegex(result.error, "0xde00")
+        self.assertEqual(struct.unpack_from("<3I", result.aprom, 0x200),
+                         (0x20000FF3, 0x20000FF7, 0x20000FF3))
+
+    def test_forbidden(self):
+        """The chip refuses these and says so in ISPFF."""
+        for name, operation in {"itself": flash(ERASE, 0x00100000),
+                                "itself, a word": flash(PROGRAM, 0x00100000),
+                                "no flash": flash(READ, 0x8000)}.items():
+            with self.subTest(name):
+                clear = read(ISPCON) + self.LOG + write(ISPCON, ISPEN | ISPFF)
+                log = clear + read(ISPCON) + self.LOG + STOP
+                result = self.boot(load(6, SRAM) + self.START + operation + log)
+                self.assertEqual(logged(result, 2), [ISPEN | ISPFF, ISPEN])
+                self.assertEqual(result.flash_changes, [])
+        # the firmware may read, but not change itself
+        code = load(6, SRAM) + self.START + flash(READ, 4) + read(ISPDAT) + self.LOG
+        result = run(code + flash(ERASE, 0x200) + read(ISPCON) + self.LOG + STOP)
+        self.assertEqual(logged(result, 2), [CODE | 1, ISPEN | ISPFF])
+        self.assertEqual(result.flash_changes, [])
+
+    def test_strictness(self):
+        lock = write(0x50000100, 0)
+        for code, message in (
+                (UNLOCK + write(0x50000204, 1) + write(ISPCON, ISPEN), "used without its clock"),
+                (UNLOCK + FLASH_CLOCK + flash(ERASE, 0), "started without ISPEN"),
+                (self.START + flash(ERASE, 0, 0, [0xBF00, 0xBF00]), "without an ISB"),
+                (self.START + flash(ERASE, 0, 0, DSB), "without an ISB"),
+                (self.START + flash(ERASE, 0x100), "address 0x00000100 is not aligned"),
+                (self.START + flash(PROGRAM, 2), "address 0x00000002 is not aligned"),
+                (self.START + flash(0x0B, 0), "command 0x0000000b is not modelled"),
+                (self.START + flash(READ, 0x00300000), "CONFIG are not modelled"),
+                (self.START + write(ISPCON, 0x21), "bits 0x00000020 of register 0x5000c000"),
+                (self.START + lock + flash(ERASE, 0) + STOP, "0xde00")):
+            result = self.boot(code)
+            self.assertRegex(result.error, message)
+            self.assertEqual(result.flash_changes, [])
+        self.assertEqual(result.ignored_writes[0][:10], "0x5000c010")
+
+    def test_what_starts(self):
+        """After power-on and after a reset by the watchdog CONFIG0.CBS decides,
+        after a reset by a program its bit BS."""
+        def program(select, stop):
+            """Selects what starts next, resets the chip, stops the second time."""
+            return (load(1, SRAM_END - 4) + [0x6808, 0xBF00] + load(2, 0x600D + stop)   # ldr r0
+                    + [0x4290, 0xD101] + STOP + [0xBF00]        # cmp r0, r2; bne
+                    + [0x600A, 0xBF00] + self.START             # str r2, [r1]
+                    + write(ISPCON, ISPEN | select) + RESET + FOREVER)
+
+        both = image(program(BS, 1)), image(program(0, 2))      # firmware, bootloader
+        for cbs, places in (0, ["APROM", "LDROM", "APROM"]), (1, ["LDROM", "APROM", "LDROM"]):
+            result = chipsim.run(both[0], (), timing="no waits", bootloader=both[1], cbs=cbs,
+                                 limit_ms=1)
+            self.assertEqual([reset.to for reset in result.resets][:3], places)
+            self.assertEqual({reset.by for reset in result.resets}, {"firmware"})
+        dog = UNLOCK + write(0x50000208, 1) + write(WTCR, 0x82) + FOREVER
+        stop = read(RSTSRC) + STOP
+        for cbs, firmware, bootloader in (0, FOREVER, dog), (1, dog, FOREVER):
+            result = chipsim.run(image(firmware), (), bootloader=image(bootloader), cbs=cbs,
+                                 limit_ms=110)
+            self.assertEqual([tuple(reset[1:]) for reset in result.resets],
+                             [("watchdog", "LDROM" if cbs == 0 else "APROM", True)])
+        # the one that does not start is only data
+        self.assertRegex(chipsim.run(image(stop), (), bootloader=image(FOREVER)).error, "0xde00")
+
+    def test_power_cut(self):
+        """It leaves the page or the word that was being changed half done."""
+        for code, begin, size, micros in (
+                (flash(ERASE, 0x200), 0x200, 512, 20000), (flash(PROGRAM, 0x300, 0), 0x300, 4, 40)):
+            for part in 0, 0.5, 1.5:
+                erase_first = flash(ERASE, 0x200) if size == 4 else []
+                bootloader = image(self.START + erase_first + code + FOREVER)
+                with live.Display(self.FIRMWARE, bootloader, timing="no waits", cbs=0) as display:
+                    display.power(True)
+                    display.sleep(0.1)
+                    when = display.state().flash_changes[-1].ms / 1000
+                with live.Display(self.FIRMWARE, bootloader, timing="no waits", cbs=0) as display:
+                    display.power(True)
+                    display.power(False, after=when + micros * 1e-6 * part - 1e-7 * (part == 0))
+                    display.sleep(0.1)
+                    aprom = display.state().aprom
+                changed = np.frombuffer(aprom[begin:begin + size], np.uint8)
+                ones = np.unpackbits(changed).mean()
+                expected = part if size == 512 else 1 - part
+                self.assertAlmostEqual(ones, min(max(expected, 0), 1), delta=0.2 if part == 0.5 else 0)
+                self.assertEqual(aprom[:0x200], self.FIRMWARE[:0x200])
+                self.assertEqual(aprom[0x400:len(self.FIRMWARE)], self.FIRMWARE[0x400:])
 
 
 class ArithmeticTest(unittest.TestCase):

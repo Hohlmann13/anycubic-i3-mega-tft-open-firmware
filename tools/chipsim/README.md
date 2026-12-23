@@ -1,10 +1,10 @@
 # Chip simulator
 
-Runs the real firmware image `mel007.bin` on a PC, without the display. It
-models the NUC120LC1BN (Cortex-M0 with its cycle counts and the peripherals
-the firmware uses), what is wired to it on the MEL007 board (panel, touch
-foil, buzzer), and a computer that sends commands over USB or the UART and
-collects the answers.
+Runs the real firmware image `mel007.bin` on a PC, without the display, and the
+bootloaders as well. It models the NUC120LC1BN (Cortex-M0 with its cycle counts
+and the peripherals the firmware uses), what is wired to it on the MEL007 board
+(panel, touch foil, buzzer), and a computer that sends commands over USB or the
+UART and collects the answers.
 
 It is a model. **Its results are simulated and are never called a test on
 hardware**, neither in documents nor in commit messages or release notes.
@@ -43,6 +43,36 @@ not start, or `slow_clock=15000` for a watchdog that is 50 % too fast.
 `chipsim.Request` puts a finger on the screen or sets another timeout,
 `chipsim.profile()` tells which functions the time goes to.
 
+## A display to talk to
+
+`live.py` runs the simulator as a child process and gives a program a serial
+port to it that looks like the one of pyserial. So the project's own tools work
+with the real firmware, here the host tool:
+
+```python
+import live, mel007_host
+from unittest import mock
+
+with live.Display("firmware/build/mel007.bin", "firmware/build/boot_usb.bin", cbs=0) as display:
+    with mock.patch.object(mel007_host, "time", display):
+        display.power(True)
+        display.sleep(1)
+        device = mel007_host.Mel007(None, ser=display.serial(open=True))
+        device.flash_firmware(open("other.bin", "rb").read())
+        display.state().aprom           # the same fields as from chipsim.run()
+```
+
+Time is simulated: it moves on only while the program waits, sends or receives,
+and `display` takes the place of the module `time`. What the program itself
+needs for its work costs no time.
+
+`display.power()` switches the display on and off, on request in the middle of
+what the program does next, `display.touch()` puts a finger on the screen,
+`display.set()` changes an option. As on Linux, the port is gone when the
+display restarts, and if the program still holds the old one then, the new one
+gets another name and cannot be opened until the display has restarted once more.
+On J1 the port refuses every other baud rate than that of the display.
+
 ## What it is strict about
 
 The run ends with an error that names the address and the program counter at
@@ -50,7 +80,8 @@ The run ends with an error that names the address and the program counter at
 * an access to an address where nothing is, a write to the flash, an unaligned
   access, an undefined instruction, a jump to where no code is;
 * a peripheral used without its clock or held in reset, a clock source that
-  does not run, a wrong baud rate, an ADC channel whose pin is not analog;
+  does not run, a wrong baud rate, an ADC channel whose pin is not analog, an
+  operation of the flash without the ISB that the manual wants right behind it;
 * everything the chip has but the model does not (yet), down to single bits of
   a register: better an error than a value the real chip would never deliver.
 
@@ -87,14 +118,36 @@ A HardFault ends the run as well. With `hard_fault=1` it starts its handler, as
 in the chip, and is noted in `faults`; another one in there locks the CPU up
 until the NMI or a reset.
 
-## Resets
+## Resets and the bootloader
 
 The firmware and the watchdog can reset the chip. Then all peripherals and the
 CPU start again, the SRAM keeps its content, and a host on USB notices that the
 display is gone, sets it up again and goes on with its next request; the one
 before is lost. `resets` lists when it happened, who it was, what starts, and
-whether the watchdog was still counting. If that is the bootloader (the firmware
-asked for it, or the watchdog did it with `cbs=0`), the run ends there.
+whether the watchdog was still counting.
+
+What starts is the firmware in the APROM or the bootloader in the LDROM: after a
+reset by a program its bit ISPCON.BS decides, after power-on and after a reset by
+the watchdog CONFIG0.CBS (option `cbs`; the displays have 0, bootloader first).
+`run()` and `Display()` take the image of the bootloader as well. Without one the
+firmware starts at power-on, and a run ends where the bootloader would start.
+
+The bootloader can read the flash, erase pages of the firmware and write words.
+`flash_changes` lists all of that, `aprom` is the content at the end. A page takes
+20 ms and a word 40 us (`erase_ms`, `write_us`), and the CPU stands still
+meanwhile. Writing only turns ones into zeros. If the power fails or a reset
+comes in the middle of it, each bit has changed with the probability that
+corresponds to the time that has passed; that is a guess, see below. The flash
+keeps its content without power, the SRAM comes back with random values.
+Everything that is not cut short succeeds, unless `bad_word` is the address of a
+word: one of its bits then stays 1 when it is written.
+
+The manual leaves two things open, so there are options for both answers:
+
+* `keep_sources`: does RSTSRC still name the watchdog after the bootloader has
+  started the firmware with another reset (1, the default) or not (0)?
+* `watchdog_stays=1` is the worst case for a bootloader that knows nothing about
+  a watchdog: nothing stops it once it runs, no program and no restart by one.
 
 `slow_clock` is the frequency of the watchdog's oscillator in Hz. A higher one
 makes tests shorter, with 0 it never starts.
@@ -158,15 +211,21 @@ model is up to that time too slow.
   delays (pause between packets, retry after a NAK, fetching the answer). It
   can also send small, empty and repeated packets, reset the bus or configure
   the display again in the middle of a frame, and make control transfers or
-  send bytes over the UART at the same time. Suspend, resume and a pulled plug
-  are missing.
+  send bytes over the UART at the same time. Suspend and resume are missing, and
+  a display on USB is always powered by its plug.
 * **The analog side of the touch foil**: settling, noise, pressure. The model
   has ideal voltages. It also does not check that the ADC gets the pause it
   needs between two conversions.
 * **How the buzzer sounds.** The result only has the tones at its pin.
-* **Reading and programming the flash**, and with it the bootloader and
-  updates; timers, power-down, code in the SRAM; of the PWM all but channel 0
-  in auto-reload mode.
+* **How the flash behaves.** On the display it has its own times, it can fail in
+  more ways than the one word of the option `bad_word`, a page or word that was
+  cut short may read differently each time or fade later, and a supply
+  that goes down slowly can do more harm than one that is gone at once. An
+  update that survives everything here can still fail there.
+* **Everything else about the flash**: CONFIG, the data flash, writing the
+  LDROM. A program that tries it gets the error of the chip or ends the run.
+* Timers, power-down, code in the SRAM; of the PWM all but channel 0 in
+  auto-reload mode.
 * Tolerances: oscillators, temperature, supply voltage, start-up times.
 
 ## Files
@@ -174,7 +233,8 @@ model is up to that time too slow.
 `ChipSim.cs` options, input, output · `Chip.cs` memory map and time ·
 `Cpu.cs` instructions · `Core.cs` SysTick and interrupts · `Units.cs`
 peripherals · `Usb.cs` USB controller · `Board.cs` panel, touch, buzzer ·
-`Hosts.cs` the computer at the other end · `chipsim.py` builds and runs it.
+`Hosts.cs` the computer at the other end · `Live.cs` its serial port for a
+program outside · `chipsim.py` builds and runs it · `live.py` a display to talk to.
 
 The C# code has to compile with the C# 5 compiler of Windows: no `$""`, no
 `=>` members, no `out var`, no tuples, no `nameof`, no `?.`. The tests in

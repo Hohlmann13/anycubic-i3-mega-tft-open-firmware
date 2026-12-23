@@ -168,7 +168,7 @@ class SystemUnit : RegisterUnit
 
     double crystalStable, pllStable;        // times in microseconds
     int unlockStep;                         // values of the unlock sequence seen so far
-    uint resetSource = 1;                   // power-on; nothing but the firmware clears it
+    uint resetSource;
 
     public SystemUnit(Chip chip) : base(chip, "system control", 0x50000000)
     {
@@ -195,12 +195,15 @@ class SystemUnit : RegisterUnit
     }
 
     /* The real chip leaves the crystal running when the firmware resets it.
-     * Here it always starts again, and the firmware has to wait for it. */
+     * Here it always starts again, and the firmware has to wait for it. The
+     * bits in RSTSRC stay until the program clears them. The manual does not
+     * say so clearly; without KeepSources each reset removes the others. */
     public override void Reset()
     {
         base.Reset();
-        if (Chip.Restarts.Count > 0)
-            resetSource |= Chip.Restarts[Chip.Restarts.Count - 1].ByWatchdog ? 1u << 2 : 1u << 5;
+        if (Chip.Cause == Cause.Power || !Chip.Options.KeepSources)
+            resetSource = 0;
+        resetSource |= (uint)Chip.Cause;
         crystalStable = pllStable = double.PositiveInfinity;
         unlockStep = 0;
     }
@@ -534,25 +537,51 @@ class GpioUnit : Unit
     }
 }
 
-/* Flash memory controller. Only the choice of what starts after a reset (it
- * survives one, but the run goes on only when that was the firmware, which is
- * the default here); reading and programming the flash is not modelled. */
-class FlashUnit : RegisterUnit
+/* Something the program did to its flash. */
+class FlashChange
 {
-    const uint Control = 0x00, Trigger = 0x10;
+    public double Time;                     // of its beginning, in microseconds
+    public bool Erase;                      // a page, else a word was written
+    public uint Address;
+}
+
+/* Flash memory controller: what starts after a reset, and the operations that
+ * a program uses to read and change the flash (ISP). An erased page has only
+ * ones, and writing a word can only turn ones into zeros. The CPU stands still
+ * meanwhile, the peripherals do not. No CONFIG words, no data flash, and no way
+ * to change the LDROM: LDUEN cannot be set. */
+class FlashUnit : Unit
+{
+    const uint Control = 0x00, Address = 0x04, Data = 0x08, Command = 0x0C, Trigger = 0x10;
+    const uint Enable = 1, BootSelect = 1u << 1, Failed = 1u << 6;      // in Control
+    const uint ReadWord = 0x00, WriteWord = 0x21, ErasePage = 0x22;     // in Command
+    const uint PageSize = 512, LdromBase = 0x00100000;
+    const uint DataFlash = 0x0001F000, Config = 0x00300000;
+
+    readonly Timer finish;
+    uint control, address, data, command;
+    uint[] target;                          // flash that is being changed, else null
+    long started;
+    public readonly List<FlashChange> Changes = new List<FlashChange>();
 
     public FlashUnit(Chip chip) : base(chip, "the flash controller", 0x5000C000)
     {
-        Define(Control, 0, ~0u, ~0u);
-        Define(0x04, 0, ~0u);               // ISPADR
-        Define(0x08, 0, ~0u);               // ISPDAT
-        Define(0x0C, 0, ~0u);               // ISPCMD
-        Define(Trigger, 0, 1, ~0u);
+        finish = chip.NewTimer(due => Change(1), false);
+    }
+
+    /* A reset or a power cut in the middle of an operation leaves a word or a
+     * page that is only partly changed. */
+    public override void Reset()
+    {
+        if (target != null)
+            Change((double)(Chip.Now - started) / (finish.Due - started));
+        control = address = data = command = 0;
     }
 
     public bool BootsLdrom
     {
-        get { return (Read(Control) & 2) != 0; }
+        get { return (control & BootSelect) != 0; }
+        set { control = value ? control | BootSelect : control & ~BootSelect; }
     }
 
     public override void CheckRunning()
@@ -561,10 +590,97 @@ class FlashUnit : RegisterUnit
             throw new ModelError(Name + " is used without its clock");
     }
 
-    protected override void Changed(uint offset, uint value)
+    /* ---- operations ---- */
+
+    void Start()
     {
-        if (offset == Trigger && value != 0)
-            throw new ModelError("reading and programming the flash is not modelled");
+        if ((control & Enable) == 0)
+            throw new ModelError(Name + " is started without ISPEN");
+        if (!Chip.Cpu.BarrierFollows)       // the manual asks for it, not for what happens else
+            throw new ModelError(Name + " is started without an ISB right behind it");
+        if (command != ReadWord && command != WriteWord && command != ErasePage)
+            throw new ModelError(Name + ": command " + Chip.Hex(command) + " is not modelled");
+        if (address % (command == ErasePage ? PageSize : 4) != 0)
+            throw new ModelError(Name + ": address " + Chip.Hex(address) + " is not aligned");
+        if (address - DataFlash < 0x1000 || address >= Config && address < Config + 8)
+            throw new ModelError(Name + ": data flash and CONFIG are not modelled");
+
+        bool inAprom = address < Chip.FlashSize;
+        bool exists = inAprom || address - LdromBase < Chip.LdromSize && Chip.Ldrom != null;
+        /* only the bootloader may change the firmware, and nobody the bootloader */
+        if (!exists || command != ReadWord && !(inAprom && Chip.InLdrom)) {
+            control |= Failed;
+            return;
+        }
+        if (command == ReadWord) {
+            data = (inAprom ? Chip.Aprom : Chip.Ldrom)[address % LdromBase / 4];
+            return;
+        }
+        bool erase = command == ErasePage;
+        target = Chip.Aprom;
+        started = Chip.Now;
+        Changes.Add(new FlashChange {
+            Time = Chip.Micros(started), Erase = erase, Address = address,
+        });
+        Chip.Start(finish, started + Chip.Cycles(erase ? Chip.Options.EraseMs * 1000
+                                                       : Chip.Options.WriteMicros));
+        Chip.Halt(finish.Due);
+    }
+
+    /* part: how much of its time the operation got. Which bits have changed by
+     * then is only a guess: each one with this probability. */
+    void Change(double part)
+    {
+        uint noise = Chip.Noise + (uint)Changes.Count;
+        uint count = command == ErasePage ? PageSize / 4 : 1;
+        for (uint i = address / 4; i < address / 4 + count; i++) {
+            uint before = target[i], after = command == ErasePage ? ~0u : before & data;
+            uint falling = before & ~after;
+            if (4 * i == Chip.Options.BadWord)
+                after |= falling & (0 - falling);       // the lowest one of these bits stays
+            for (int bit = 0; bit < 32; bit++) {
+                noise = noise * 1664525 + 1013904223;
+                if ((noise >> 8) / (double)(1 << 24) < part)
+                    before = before & ~(1u << bit) | after & 1u << bit;
+            }
+            target[i] = before;
+        }
+        target = null;
+        finish.Due = Timer.Off;
+    }
+
+    /* ---- registers ---- */
+
+    public override uint Read(uint offset)
+    {
+        switch (offset) {
+        case Control: return control;
+        case Address: return address;
+        case Data: return data;
+        case Command: return command;
+        case Trigger: return 0;             // while it is 1 the CPU stands still
+        default: throw Unknown(offset);
+        }
+    }
+
+    public override void Write(uint offset, uint value)
+    {
+        switch (offset) {
+        case Address: address = value; return;
+        case Data: data = value; return;
+        case Command: command = value; return;
+        case Control:
+            Refuse(offset, value & ~(Enable | BootSelect | Failed));
+            if (Chip.MayWriteProtected(Base + offset))
+                control = value & ~Failed | control & ~value & Failed;      // 1 clears it
+            return;
+        case Trigger:
+            Refuse(offset, value & ~1u);
+            if (value != 0 && Chip.MayWriteProtected(Base + offset))
+                Start();
+            return;
+        default: throw Unknown(offset);
+        }
     }
 }
 
@@ -578,7 +694,6 @@ class WatchdogUnit : Peripheral
 
     readonly Timer timeout, reset;
     uint control, flags;
-    bool resetting;                     // the next reset is ours
 
     public WatchdogUnit(Chip chip) : base(chip, "the watchdog", 0x40004000, 0)
     {
@@ -586,13 +701,21 @@ class WatchdogUnit : Peripheral
         reset = chip.NewTimer(ResetChip, false);
     }
 
+    /* Every reset stops it. With the option WatchdogStays only its own does
+     * and a power cut: a restart by the program changes nothing then. */
     public override void Reset()
     {
-        control = Interval;
-        flags = resetting ? ResetFlag : 0;      // tells afterwards who it was
-        resetting = false;
-        timeout.Due = reset.Due = Timer.Off;
+        if (!Stays || Chip.Cause != Cause.Program) {
+            control = Interval;
+            flags = Chip.Cause == Cause.Watchdog ? ResetFlag : 0;   // tells who it was
+            timeout.Due = reset.Due = Timer.Off;
+        }
         UpdateLine();
+    }
+
+    bool Stays
+    {
+        get { return Chip.Options.WatchdogStays; }
     }
 
     public bool On
@@ -602,7 +725,7 @@ class WatchdogUnit : Peripheral
 
     double Micros(int clocks)
     {
-        return clocks * 1e6 / Chip.Sys.WatchdogClock;
+        return clocks * 1e6 / (Stays ? Chip.Options.SlowClock : Chip.Sys.WatchdogClock);
     }
 
     /* How long it keeps the chip in reset. */
@@ -613,7 +736,8 @@ class WatchdogUnit : Peripheral
 
     void Timeout(long due)
     {
-        CheckRunning();
+        if (!Stays)
+            CheckRunning();
         if ((control & InterruptEnable) != 0)
             flags |= TimeoutFlag;
         UpdateLine();
@@ -622,7 +746,6 @@ class WatchdogUnit : Peripheral
 
     void ResetChip(long due)
     {
-        resetting = true;
         Chip.SystemReset(true);
     }
 
@@ -646,6 +769,8 @@ class WatchdogUnit : Peripheral
         Refuse(offset, value & ~(Interval | Enable | InterruptEnable | TimeoutFlag | ResetFlag
                                  | ResetEnable | CountAgain));      // debugger, wake-up
         if (!Chip.MayWriteProtected(Base + offset))
+            return;
+        if (Stays && On && (value & Enable) == 0)
             return;
         uint before = control;
         control = value & (Interval | Enable | InterruptEnable | ResetEnable);

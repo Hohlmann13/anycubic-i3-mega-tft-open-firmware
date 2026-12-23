@@ -288,10 +288,16 @@ def tone_of(row):
 Port = collections.namedtuple("Port", "mode input_off output mask function")
 
 
-# The chip started again: when (ms since power-on), because of whom ("firmware" or
-# "watchdog"), from where ("APROM", or "LDROM", which ends the run), and
-# whether the watchdog was still counting at that moment
+# The chip started again: when (ms since the beginning), because of whom ("firmware"
+# or "watchdog", in live.py also "power"), from where ("APROM", or "LDROM", which
+# ends the run if there is no bootloader), and whether the watchdog was still
+# counting at that moment
 Reset = collections.namedtuple("Reset", "ms by to watchdog_on")
+
+
+# The bootloader has erased a page ("erase") or written a word ("write"): when it
+# began (ms since the beginning), and where
+FlashChange = collections.namedtuple("FlashChange", "ms what address")
 
 
 class Result:
@@ -325,7 +331,8 @@ class Result:
         self.buzzer_start = fields["buzzer_start"]  # level of PA12 before the first edge
         self.buzzer_edges = np.array(fields["buzzer_edges"]) / 1000     # ms
         self.buzzer_on = self.buzzer_start == (len(self.buzzer_edges) % 2 == 0)     # at the end
-        self.tones = tones_in(self.buzzer_edges.tolist())   # what these edges sound like
+        edges = self.buzzer_edges.tolist()      # without power the pin was low at first
+        self.tones = tones_in(edges if self.buzzer_start else [0.0] + edges)    # their sound
         self.packets = fields["packets"]
         self.naks = fields["naks"]
         self.uart_overruns = fields["uart_overruns"]
@@ -334,13 +341,16 @@ class Result:
         self.transfers = [tuple(line.split(" ", 1)) for line in fields["control"]]
         self.control = dict(self.transfers)
         self.profile = fields.get("profile")
+        self.flash_changes = [FlashChange(change[0] / 1000, *change[1:])
+                              for change in fields["flash_changes"]]
+        self.aprom = base64.b64decode(fields["aprom"])      # the firmware's flash, 32 KB
         self.sram = base64.b64decode(fields["sram"])
         self.picture = np.frombuffer(base64.b64decode(fields["picture"]),
                                      dtype="<u2").reshape(320, 480)
 
     @property
     def reset_to(self):
-        """Where the last reset led, None without one. "LDROM" ended the run."""
+        """Where the last reset led, None without one."""
         return self.resets[-1].to if self.resets else None
 
     @property
@@ -350,20 +360,33 @@ class Result:
         return last.start_ms + last.ms - self.answers[0].start_ms
 
 
-def run(image, requests, model="pc", timing="calibrated", **options):
-    """Starts the firmware, sends the requests (frames as bytes, or Request
-    objects) and returns a Result. image is a path or the content itself;
-    options are those of the class Options in ChipSim.cs."""
-    path = None
-    if not isinstance(image, (bytes, bytearray)):
-        path = os.fspath(image)
-        with open(path, "rb") as f:
-            image = f.read()
-    requests = [r if isinstance(r, Request) else Request(r) for r in requests]
-    data = [struct.pack("<i", len(image)), image, struct.pack("<i", len(requests))]
-    data += [r.packed() for r in requests]
+def content(image):
+    """The image itself from its path, or as it is."""
+    if isinstance(image, (bytes, bytearray)):
+        return image
+    with open(image, "rb") as f:
+        return f.read()
+
+
+def command_line(model, timing, options):
     settings = {**MODELS[model], **TIMINGS[timing], **options}
-    done = subprocess.run(program() + ["%s=%s" % item for item in settings.items()],
+    return program() + ["%s=%s" % item for item in settings.items()]
+
+
+def packed_images(*images):
+    return b"".join(struct.pack("<i", len(image)) + image for image in images)
+
+
+def run(image, requests, model="pc", timing="calibrated", bootloader=b"", **options):
+    """Starts the display, sends the requests (frames as bytes, or Request
+    objects) and returns a Result. image, the firmware, and bootloader are
+    paths or the content itself; options are those of the class Options in
+    ChipSim.cs."""
+    path = None if isinstance(image, (bytes, bytearray)) else os.fspath(image)
+    requests = [r if isinstance(r, Request) else Request(r) for r in requests]
+    data = [packed_images(content(image), content(bootloader)), struct.pack("<i", len(requests))]
+    data += [r.packed() for r in requests]
+    done = subprocess.run(command_line(model, timing, options),
                           input=b"".join(data), capture_output=True)
     if done.returncode or not done.stdout:
         raise RuntimeError("the simulator failed with exit code %d: %s"

@@ -13,7 +13,8 @@
  * Files: ChipSim.cs (this one: options, input, output), Chip.cs (memory map
  * and time), Cpu.cs, Core.cs (SysTick, interrupts), Units.cs (peripherals),
  * Usb.cs (USB controller), Board.cs (panel, touch, buzzer), Hosts.cs (the
- * computer at the other end). chipsim.py builds and calls the program.
+ * computer at the other end), Live.cs (its serial port for a program outside).
+ * chipsim.py and live.py build and call the program.
  *
  * All of it has to compile with the C# 5 compiler that every Windows has as
  * well as with the .NET SDK: no newer language features.
@@ -42,14 +43,20 @@ class Options
 
     public bool Crystal = true;     // false: the 12 MHz crystal never starts
     public double SlowClock = 10000;    // Hz of the "10 kHz" oscillator; 0: it never starts
-    public bool Cbs = true;         // CONFIG0.CBS, for a reset by the watchdog: false = the
-                                    // bootloader starts first
+    public bool Cbs = true;         // CONFIG0.CBS, for a reset by the watchdog, and at power-on
+                                    // if there is a bootloader: false = that starts first
+    public bool KeepSources = true; // RSTSRC still has the bits of earlier resets
+    public bool WatchdogStays = false;  // nothing stops a running watchdog but its own reset
+    public double EraseMs = 20;     // flash: time for a page ...
+    public double WriteMicros = 40; // ... and for a word
+    public double BadWord = -1;     // flash: writing the word at this address leaves a bit at 1
     public int Nmi = 1;             // NMI_SEL works as in the manual; 2: only with its bit 8,
                                     // as in the header for the whole family; 0: not at all
     public bool HardFault = false;  // true: a HardFault starts its handler, not only the end
     public int Seed = 1;            // content of the SRAM at power-on
 
-    public bool Uart = false;       // requests over UART1 instead of USB
+    public bool Live = false;       // a program outside has the serial port, see Live.cs
+    public bool Uart = false;       // the computer uses UART1 instead of USB
     public double Gap = 2;          // USB: pause between two packets
     public double Nak = 55;         // USB: until the host tries again after a NAK
     public double Fetch = 20;       // USB: until the host fetches an answer
@@ -84,9 +91,15 @@ class Options
         case "crystal": Crystal = value != 0; break;
         case "slow_clock": SlowClock = value; break;
         case "cbs": Cbs = value != 0; break;
+        case "keep_sources": KeepSources = value != 0; break;
+        case "watchdog_stays": WatchdogStays = value != 0; break;
+        case "erase_ms": EraseMs = value; break;
+        case "write_us": WriteMicros = value; break;
+        case "bad_word": BadWord = value; break;
         case "nmi": Nmi = (int)value; break;
         case "hard_fault": HardFault = value != 0; break;
         case "seed": Seed = (int)value; break;
+        case "live": Live = value != 0; break;
         case "uart": Uart = value != 0; break;
         case "gap": Gap = value; break;
         case "nak": Nak = value; break;
@@ -134,22 +147,29 @@ static class Program
 {
     /* Everything goes through stdin and stdout, so any number of simulations
      * can run at the same time without temporary files.
-     *   stdin: int32 size, image; int32 count, then for each request
+     *   stdin: int32 size, image; int32 size, bootloader (size 0: none);
+     *          int32 count, then for each request
      *          uint32 size, int32 pressed, int32 a, int32 b, double timeout, data
-     *   stdout: one JSON object */
+     *   stdout: one JSON object
+     * With live=1 commands follow after the bootloader instead, see Live.cs. */
     static int Main(string[] arguments)
     {
         Options options = new Options();
         foreach (string argument in arguments)
             options.Set(argument);
-        BinaryReader input = new BinaryReader(Console.OpenStandardInput());
-        byte[] image = input.ReadBytes(input.ReadInt32());
-        Chip chip = new Chip(options, image, ReadRequests(input));
-        chip.Run();
-
-        byte[] output = Encoding.ASCII.GetBytes(Report(chip));
-        using (Stream stdout = Console.OpenStandardOutput())
+        using (Stream stdin = Console.OpenStandardInput(), stdout = Console.OpenStandardOutput()) {
+            BinaryReader input = new BinaryReader(stdin);
+            byte[] image = input.ReadBytes(input.ReadInt32());
+            byte[] bootloader = input.ReadBytes(input.ReadInt32());
+            if (options.Live) {
+                new Live(new Chip(options, image, bootloader, null)).Serve(stdin, stdout);
+                return 0;
+            }
+            Chip chip = new Chip(options, image, bootloader, ReadRequests(input));
+            chip.Run();
+            byte[] output = Encoding.ASCII.GetBytes(Report(chip));
             stdout.Write(output, 0, output.Length);
+        }
         return 0;
     }
 
@@ -169,7 +189,7 @@ static class Program
         return requests;
     }
 
-    static string Report(Chip chip)
+    public static string Report(Chip chip)
     {
         Panel panel = chip.Board.Panel;
         List<string> fields = new List<string>();
@@ -203,6 +223,8 @@ static class Program
         fields.Add("\"control\":" + List(chip.Host.Control.Select(Text)));
         if (chip.Cpu.Profile != null)
             fields.Add("\"profile\":" + List(chip.Cpu.Profile.Select(ProfileEntry)));
+        fields.Add("\"flash_changes\":" + List(chip.Fmc.Changes.Select(ChangeFields)));
+        fields.Add("\"aprom\":" + Text(Convert.ToBase64String(Bytes(chip.Aprom))));
         fields.Add("\"sram\":" + Text(Convert.ToBase64String(chip.SramContent())));
         fields.Add("\"picture\":" + Text(Convert.ToBase64String(panel.PictureBytes())));
         return "{" + string.Join(",\n", fields) + "}\n";
@@ -210,8 +232,20 @@ static class Program
 
     static string RestartFields(Restart restart)
     {
-        return List(new[] { Number(restart.Time), Text(restart.ByWatchdog ? "watchdog" : "firmware"),
+        return List(new[] { Number(restart.Time), Text(CauseName(restart)),
                             Text(restart.ToLdrom ? "LDROM" : "APROM"), Bool(restart.WatchdogOn) });
+    }
+
+    static string CauseName(Restart restart)
+    {
+        return restart.Cause == Cause.Power ? "power"
+               : restart.Cause == Cause.Watchdog ? "watchdog" : "firmware";
+    }
+
+    static string ChangeFields(FlashChange change)
+    {
+        return List(new[] { Number(change.Time), Text(change.Erase ? "erase" : "write"),
+                            change.Address.ToString() });
     }
 
     static string AnswerFields(Answer answer)
@@ -252,17 +286,24 @@ static class Program
         return BitConverter.ToString(data.ToArray()).Replace("-", "").ToLowerInvariant();
     }
 
-    static string Number(double value)
+    static byte[] Bytes(uint[] words)
+    {
+        byte[] bytes = new byte[4 * words.Length];
+        Buffer.BlockCopy(words, 0, bytes, 0, bytes.Length);
+        return bytes;
+    }
+
+    public static string Number(double value)
     {
         return value.ToString("0.###", CultureInfo.InvariantCulture);
     }
 
-    static string Bool(bool value)
+    public static string Bool(bool value)
     {
         return value ? "true" : "false";
     }
 
-    static string Text(string value)
+    public static string Text(string value)
     {
         return value == null ? "null"
                : "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";

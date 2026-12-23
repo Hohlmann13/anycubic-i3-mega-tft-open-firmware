@@ -67,8 +67,8 @@ class Panel
     {
         this.chip = chip;
         pins = chip.Gpio.Out;
-        for (int i = 0; i < Picture.Length; i++)
-            Picture[i] = 0xA5C3;            // recognizable where nobody painted
+        PowerOff();
+        Pixels = 0;
     }
 
     public bool On
@@ -81,6 +81,17 @@ class Panel
         byte[] bytes = new byte[2 * Picture.Length];
         Buffer.BlockCopy(Picture, 0, bytes, 0, bytes.Length);
         return bytes;
+    }
+
+    /* The picture is lost, and the controller has to be set up again. */
+    public void PowerOff()
+    {
+        asleep = true;
+        lit = false;
+        command = 0xFFFF;
+        for (int i = 0; i < Picture.Length; i++)
+            Picture[i] = 0xA5C3;            // recognizable where nobody painted
+        Pixels++;                           // for those who look whether it has changed
     }
 
     /* The firmware has answered: it must be done with the panel. */
@@ -301,21 +312,22 @@ class Buzzer
 {
     const int Pin = 12;
     readonly Chip chip;
-    bool level = true;                      // pulled up until the firmware drives it
+    bool level;                             // with power, pulled up until the firmware drives it
 
-    public readonly bool StartLevel = true;
+    public readonly bool StartLevel;
     public readonly List<double> Edges = new List<double>();        // times in microseconds
     public long LastActivity;
 
     public Buzzer(Chip chip)
     {
         this.chip = chip;
+        StartLevel = level = chip.Powered;
     }
 
     public void PinChanged()
     {
-        bool now = (chip.Sys.PinFunction(0) >> Pin & 1) != 0 ? chip.Pwm.Output
-                   : chip.Gpio.PinMode(0, Pin) == 0 || (chip.Gpio.Out[0] >> Pin & 1) != 0;
+        bool now = chip.Powered && ((chip.Sys.PinFunction(0) >> Pin & 1) != 0 ? chip.Pwm.Output
+                   : chip.Gpio.PinMode(0, Pin) == 0 || (chip.Gpio.Out[0] >> Pin & 1) != 0);
         if (now == level)
             return;
         level = now;
