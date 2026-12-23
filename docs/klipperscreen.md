@@ -362,6 +362,11 @@ command again. Rescue for a hanging firmware is described in
 
 ## Updates through Moonraker
 
+> [!NOTE]
+> Read in Moonraker's documentation and source, not tried yet. It is for version
+> 0.5.0 or later on `main`. Older versions have no `pi/mel007_macros.cfg` and do not
+> know the new options: do not switch to `main` for this before it has 0.5.0.
+
 Mainsail and Fluidd can show new versions of this repository next to those
 of Klipper and KlipperScreen, and install them. The clone on the Pi has to
 be on `main` and without changes: `git status` says `On branch main` and
@@ -399,6 +404,30 @@ firmware somewhere else.
 
 To take the entry out, delete the section from `moonraker.conf` and the
 line from `moonraker.asvc`, then restart Moonraker.
+
+## Going back to an older version
+
+For example from 0.5.0 to 0.4.1, in this order, in the folder of this repository:
+
+1. **The firmware**, only if you want the old one back as well: the old bridge also
+   works with the new firmware (simulated). Do it while the newer tools are still
+   here, as described [above](#firmware-updates-from-the-pi), with `version=v0.4.0`.
+   The release v0.4.1 has no files, its firmware is the one of 0.4.0.
+2. **The options**: take `--beep-touch`, `--beep-print`, `--moonraker`, `--stats`,
+   `--debug` and `--one-thread` out of `MEL007_ARGS` in `/etc/default/mel007`. The
+   bridge of 0.4.1 does not know them and ends at once, systemd starts it again and
+   again, and the display keeps its last picture.
+3. **The macro**: take the line `[include mel007_macros.cfg]` out of `printer.cfg` and
+   restart Klipper, then `rm ~/printer_data/config/mel007_macros.cfg`. The older
+   version does not have this file, and Klipper does not start without it.
+4. **The bridge**:
+   ```
+   git checkout v0.4.1
+   ./pi/install_mel007.sh
+   ```
+
+Port, rotation and calibration stay. `git checkout main`, or the branch you were on,
+and the installer bring the newer version back.
 
 ## Troubleshooting
 
