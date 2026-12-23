@@ -36,13 +36,51 @@ All numbers are little endian.
 | display → host | `5A` · command (1) · status (1) · length (2) · payload · CRC (1) |
 
 CRC-8, polynomial 0x07, initial value 0, over everything after the sync
-byte. Every command gets exactly one answer, sent after it has been
-executed. The host waits for the answer before sending the next command;
-that is the flow control. If no byte arrives for 100 ms inside a frame,
-the firmware drops the frame without an answer.
+byte. Every frame that arrives completely gets exactly one answer, sent
+after the command has been executed. The host waits for the answer before it
+sends the next frame; that is the flow control. Between two frames the
+display skips everything that is not `A5`.
 
-Status: 0 = ok, 1 = bad CRC, 2 = unknown command, 3 = bad arguments,
-4 = overflow, 5 = timeout, 6 = flash error (bootloader only).
+| Status | Meaning |
+|---|---|
+| 0 | ok |
+| 1 | wrong CRC |
+| 2 | unknown command |
+| 3 | bad arguments: wrong length, outside the screen, and so on |
+| 4, 5 | reserved, never sent |
+| 6 | flash error (bootloader only) |
+
+What goes wrong is reported in this order:
+
+1. **Timeout.** If the next byte of a frame does not come within 100 ms, the
+   display drops the frame without an answer and waits for the next `A5`.
+   The 100 ms start when it has worked off what it received before: drawing
+   that can take another 60 ms (simulated), and the bootloader may wait for
+   100 ms up to three times. So a host that has to give up in the middle of
+   a frame, or gets no answer, sends nothing for at least 0.5 s; otherwise
+   the display may take the next frame for the rest of the old one.
+2. **Wrong CRC:** status 1, whatever else is wrong with the frame. The
+   command is not executed, except for the pictures, see below.
+3. **Unknown command or bad arguments:** status 2 or 3.
+
+**Pictures** (BLIT, BLIT_RLE, BLIT_PAL) are drawn while they arrive, the
+display has no memory for them. So when one is dropped, or gets another
+status than 0, a part of its pixels may be on the panel already. If the wrong
+bit was in the rectangle, they are even in another place: after a
+wrong CRC or a missing answer the host has to draw the whole screen again.
+
+**Large pictures over J1:** USB makes the host wait while the receive buffer
+of the display is full, J1 does not. What arrives there while the display is
+drawing has to fit into this buffer of 1023 bytes, the rest is lost. One large
+plain area in a BLIT_RLE or BLIT_PAL is enough for that: 40 rows of one colour
+take about as long as 1000 bytes on the line (simulated). The frame then stays
+incomplete and gets no answer, and the next PING says so in bit 1. Sending the
+same frame again does not help. So over J1
+
+* a BLIT_RLE or BLIT_PAL should cover at most 15,000 pixels (480 × 31), or the
+  whole frame should have at most 1000 bytes;
+* without the crystal (PING bit 0 is 0) no frame should have more than 1000
+  bytes: the chip runs at less than half the speed then.
 
 ## Firmware commands
 
@@ -51,11 +89,11 @@ Status: 0 = ok, 1 = bad CRC, 2 = unknown command, 3 = bad arguments,
 | 0x01 | PING | – | version string, 0 byte, flags (below) |
 | 0x02 | FILL | x, y, w, h, colour (2 bytes each) | – |
 | 0x03 | BLIT | x, y, w, h (2 each), then w·h pixels RGB565 (2 bytes each, row by row) | – |
-| 0x04 | BLIT_RLE | x, y, w, h (2 each), then runs of 3 bytes: count−1 (1), colour (2) | – |
+| 0x04 | BLIT_RLE | x, y, w, h (2 each), then runs of 3 bytes: count−1 (1), colour (2); they must produce exactly w·h pixels | – |
 | 0x05 | TOUCH | – | pressed (1), a (2), b (2): raw values 0–4095 |
 | 0x06 | RAW | panel command (1), data bytes | – |
 | 0x07 | BEEP | duration ms (2), frequency Hz (2) | – |
-| 0x08 | TEXT | x, y (2 each), scale (1), foreground, background (2 each), text (ASCII, at most 51 characters) | x after the last character (2) |
+| 0x08 | TEXT | x, y (2 each), scale (1), foreground, background (2 each), text (ASCII, 1 to 51 characters) | x after the last character shown (2) |
 | 0x09 | BOOTLOADER | – | – (then restart into the bootloader) |
 | 0x0A | BLIT_PAL | x, y, w, h (2 each), palette size n (1, at most 128), n colours (2 each), then codes (below); firmware 0.3.3 and later | – |
 
@@ -83,14 +121,35 @@ reference decoder.
 
 * Coordinates: 480 × 320 landscape, (0,0) top left. Rectangles that cross
   the edge are rejected with status 3.
+* A picture with too few pixels, too many, or an incomplete one at the end
+  gets status 3; what does not fit into the rectangle is not drawn. Firmware
+  up to 0.4.0 says status 0 to a BLIT_RLE with a wrong number of pixels.
 * A frame carries at most 65,535 payload bytes, so one BLIT carries at most
   32,763 pixels. `mel007_host.py` splits larger images by rows.
 * TOUCH: a is the position on layer PA0/PA2, b on layer PA1/PA3. The host
   does the calibration (see [hardware.md](hardware.md#touch)).
-* RAW passes commands to the panel unchanged, for example `0x36` (MADCTL)
-  for another orientation or `0x21`/`0x20` to invert the colours.
+* RAW is for diagnosis: it passes a command with up to 63 data bytes to the
+  panel unchanged, for example `0x36` (MADCTL) for another orientation or
+  `0x21`/`0x20` to invert the colours. The display does not check it, and
+  nothing takes it back: afterwards the picture may be mirrored, in wrong
+  colours, in the wrong place or dark until the display is switched off and
+  on. The bridge does not use it.
+* PING and TOUCH ignore a payload. BOOTLOADER does too, but refuses one of
+  more than 64 bytes with status 3.
+* BEEP plays the tone and answers when it is over; until then the display
+  does nothing else. A tone lasts at most 2000 ms and has 100 to 5000 Hz.
+  Values beyond that are not an error, the nearest one that is allowed
+  sounds. Frequency 0 stands for 2700 Hz, duration 0 makes no sound. The
+  display plays whole periods, at least one, so a tone can be up to half a
+  period shorter or longer, and a very short one lasts one period. Firmware
+  up to 0.4.0 has no limits and plays every tone about three times too low
+  and three times too long (simulated).
 * TEXT knows upper case letters, digits and punctuation (5×7 font,
-  scale 1 = 6×8 pixels per character); lower case is shown as upper case.
+  scale 1 = 6×8 pixels per character); lower case is shown as upper case,
+  everything else as a question mark; a 0 byte ends the text. The scale is at
+  least 1, x less than 480, and all 8 × scale pixel rows have to be on the
+  screen, else status 3. Characters that do not fit into the line are left
+  out; the answer tells where the text ended.
 * BOOTLOADER answers first and then restarts the chip from the LDROM. Over
   USB the serial port disappears briefly and comes back; the host must
   reopen it.

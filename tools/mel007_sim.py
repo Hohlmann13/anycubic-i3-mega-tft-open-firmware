@@ -21,6 +21,9 @@ ST_OK, ST_CRC, ST_UNKNOWN, ST_ARGS, ST_FLASH = 0, 1, 2, 3, 6
 class Mel007Sim:
     """Fake serial port with a display behind it."""
 
+    BEEP_MS = 2000                          # longest tone; 65535 up to firmware 0.4.0
+    BEEP_HZ = (100, 5000)
+
     def __init__(self, fw_name="MEL007-FW 0.3", bl_name="MEL007-BL 0.1",
                  usb=False, touch_script=None, pal=False):
         self.fw_name, self.bl_name, self.usb = fw_name, bl_name, usb
@@ -34,8 +37,8 @@ class Mel007Sim:
         self.timeout = 1.0
         self.is_open = True
         self.touch_script = touch_script    # callable or iterable of samples
-        self.texts = []                     # (x, y, text)
-        self.beeps = []
+        self.texts = []                     # (x, y, text), without what is cut off
+        self.beeps = []                     # (ms, Hz) of the tones that sound
         self.frames = {}                    # command -> count
         self.rx_bytes = 0
         self.rle_pixel_errors = 0           # RLE streams with a wrong length
@@ -85,6 +88,8 @@ class Mel007Sim:
             cmd, payload, crc = frame[0], frame[3:-1], frame[-1]
             self.frames[cmd] = self.frames.get(cmd, 0) + 1
             if mh.crc8(frame[:-1]) != crc:
+                if self._is_picture(cmd):   # it is drawn while it arrives
+                    self._blit(cmd, payload)
                 self._reply(cmd, ST_CRC)
                 continue
             if self.bootloader:
@@ -96,40 +101,46 @@ class Mel007Sim:
     def _rect_ok(x, y, w, h):
         return w and h and x + w <= mh.WIDTH and y + h <= mh.HEIGHT
 
+    def _is_picture(self, cmd):
+        return not self.bootloader and (cmd in (mh.CMD_BLIT, mh.CMD_BLIT_RLE)
+                                        or cmd == mh.CMD_BLIT_PAL and self.pal)
+
     def _blit(self, cmd, p):
+        """Returns the status. Like the display it draws the pixels before a
+        fault, and never more than fit into the rectangle."""
         if len(p) < 8:
             return ST_ARGS
         x, y, w, h = struct.unpack_from("<4H", p)
         if not self._rect_ok(x, y, w, h):
             return ST_ARGS
-        data = p[8:]
+        data = bytes(p[8:])
+        whole = True
         if cmd == mh.CMD_BLIT:
             px = np.frombuffer(data[:len(data) // 2 * 2], "<u2")
-            status = ST_OK if len(data) == 2 * w * h else ST_ARGS
+            whole = len(data) % 2 == 0
         elif cmd == mh.CMD_BLIT_PAL:
-            px = self._pal_decode(bytes(data))
-            status = ST_OK if px is not None and len(px) == w * h else ST_ARGS
+            px = self._pal_decode(data)
             if px is None:
-                return status
+                px, whole = self._pal_decode(data, part=True), False
         else:
             runs = np.frombuffer(data[:len(data) // 3 * 3],
                                  np.dtype([("n", "u1"), ("c", "<u2")]))
             px = np.repeat(runs["c"], runs["n"].astype(np.int64) + 1)
-            status = ST_OK
+            whole = len(data) % 3 == 0
             if len(px) != w * h:
                 self.rle_pixel_errors += 1
         n = min(len(px), w * h)
         win = self.fb[y:y + h, x:x + w].reshape(-1).copy()
         win[:n] = px[:n]
         self.fb[y:y + h, x:x + w] = win.reshape(h, w)
-        return status
+        return ST_OK if whole and len(px) == w * h else ST_ARGS
 
     @staticmethod
-    def _pal_decode(d):
+    def _pal_decode(d, part=False):
         """Reference decoder for BLIT_PAL (see docs/protocol.md); None if
-        the stream is malformed."""
+        the stream is malformed, or with part=True the pixels before that."""
         if not d or d[0] > 128 or len(d) < 1 + 2 * d[0]:
-            return None
+            return np.array([], np.uint16) if part else None
         n = d[0]
         pal = struct.unpack_from("<%dH" % n, d, 1)
         i, last, out = 1 + 2 * n, 0, []
@@ -137,7 +148,7 @@ class Mel007Sim:
             b = d[i]
             if b < 0x80:
                 if b >= n:
-                    return None
+                    break
                 last = pal[b]
                 out.append(last)
                 i += 1
@@ -152,8 +163,8 @@ class Mel007Sim:
                 out.append(last)
                 i += 3
             else:
-                return None
-        return np.array(out, np.uint16)
+                break
+        return np.array(out, np.uint16) if i == len(d) or part else None
 
     def _touch(self):
         s = self.touch_script
@@ -168,7 +179,7 @@ class Mel007Sim:
             return (False, 0, 0)
 
     def _firmware(self, cmd, p):
-        if cmd in (mh.CMD_BLIT, mh.CMD_BLIT_RLE) or (cmd == mh.CMD_BLIT_PAL and self.pal):
+        if self._is_picture(cmd):
             self._reply(cmd, self._blit(cmd, p))
         elif cmd == mh.CMD_PING:
             flags = 1 | (8 if self.usb else 0) | (mh.FLAG_PAL if self.pal else 0)
@@ -187,18 +198,26 @@ class Mel007Sim:
         elif cmd == mh.CMD_BEEP:
             if len(p) != 4:
                 return self._reply(cmd, ST_ARGS)
-            self.beeps.append(struct.unpack("<2H", p))
+            ms, hz = struct.unpack("<2H", p)
+            if ms:
+                low, high = self.BEEP_HZ
+                self.beeps.append((min(ms, self.BEEP_MS), min(max(hz or 2700, low), high)))
             self._reply(cmd, ST_OK)
         elif cmd == mh.CMD_TEXT:
             if not 10 <= len(p) <= 60:
                 return self._reply(cmd, ST_ARGS)
             x, y, scale = struct.unpack_from("<HHB", p)
-            s = p[9:].decode("ascii")
+            if not self._rect_ok(x, y, 1, 8 * scale):
+                return self._reply(cmd, ST_ARGS)
+            s = p[9:].split(b"\0")[0].decode("ascii", "replace").replace("\ufffd", "?")
+            s = s[:(mh.WIDTH - x) // (6 * scale)]       # what fits into the line
             self.texts.append((x, y, s))
             self._reply(cmd, ST_OK, struct.pack("<H", x + 6 * scale * len(s)))
         elif cmd == mh.CMD_RAW:
-            self._reply(cmd, ST_OK if p else ST_ARGS)
+            self._reply(cmd, ST_OK if 1 <= len(p) <= 64 else ST_ARGS)
         elif cmd == mh.CMD_BOOTLOADER:
+            if len(p) > 64:
+                return self._reply(cmd, ST_ARGS)
             self._reply(cmd, ST_OK)
             self.bootloader = True
         else:

@@ -67,6 +67,7 @@ class EventClock(base.FakeClock):
 class UsbDisplay(Mel007Sim):
     """On USB the port goes away while the display restarts."""
 
+    BEEP_MS = 65535                         # like firmware 0.4.0
     line = None
     restart_delay, restart_time = 0.01, 0.5
     more_flags = 0                      # for PING

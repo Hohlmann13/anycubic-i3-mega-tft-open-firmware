@@ -28,9 +28,9 @@ enum {
     CMD_TOUCH = 0x05, CMD_RAW = 0x06, CMD_BEEP = 0x07, CMD_TEXT = 0x08,
     CMD_BOOTLOADER = 0x09, CMD_BLIT_PAL = 0x0A,
 };
-enum {
-    ST_OK = 0, ST_CRC = 1, ST_UNKNOWN = 2, ST_ARGS = 3, ST_OVERFLOW = 4,
-    ST_TIMEOUT = 5,
+enum {                                  /* 4 and 5 are reserved, never sent */
+    ST_OK = 0, ST_CRC = 1, ST_UNKNOWN = 2, ST_ARGS = 3,
+    ST_TIMEOUT = -1,            /* the rest of a frame is missing: no answer */
 };
 
 static volatile uint32_t ms_ticks;
@@ -54,18 +54,35 @@ void delay_ms(uint32_t ms)
         ;
 }
 
-static void delay_us(uint32_t us)
-{
-    /* About 6 cycles per turn on the Cortex-M0. */
-    for (volatile uint32_t n = us * (hclk / 6000000u) + 1; n; n--)
-        ;
-}
-
 static void systick_start(void)
 {
     SYST_RVR = hclk / 1000 - 1;
     SYST_CVR = 0;
     SYST_CSR = 7;               /* core clock, interrupt, enable */
+}
+
+/* CPU cycles since *last, which is a value of the SysTick counter and moves
+ * on to the current one. Counted cycles do not depend on the compiler or on
+ * the wait states of the flash, as those of an empty loop do. The counter
+ * starts again every millisecond; if an interrupt takes longer than that,
+ * whole milliseconds are missing here, so a wait gets longer, never shorter.
+ * Needs systick_start(). */
+static uint32_t cycles_since(uint32_t *last)
+{
+    uint32_t now = SYST_CVR, n = *last - now;   /* it counts down to 0 */
+
+    if (now > *last)
+        n += SYST_RVR + 1;
+    *last = now;
+    return n;
+}
+
+static void delay_us(uint32_t us)
+{
+    uint32_t last = SYST_CVR, n = 0;
+
+    while (n < us * (hclk / 1000000u))
+        n += cycles_since(&last);
 }
 
 /* ---- receive ring, filled by UART1 on J1 (PB4 RX, PB5 TX) and USB ----
@@ -230,21 +247,40 @@ static void reply(uint8_t cmd, uint8_t status, const uint8_t *p, uint16_t len)
 
 /* ---- buzzer on PA12 (drives Q1) ---- */
 
-static void beep(uint16_t ms, uint16_t freq)
+#define BEEP_MAX_MS     2000    /* the display does nothing else meanwhile */
+#define BEEP_MIN_HZ     100
+#define BEEP_MAX_HZ     5000
+
+/* Plays whole periods, at least one, so that the pin is low again afterwards:
+ * the length is rounded to them. */
+static void beep(uint32_t ms, uint32_t freq)
 {
     if (!freq)
         freq = 2700;
-    uint32_t half = 500000u / freq;
-    uint32_t cycles = (uint32_t)ms * freq / 1000;
-    while (cycles--) {
-        GPIO_PDIO(PORTA, 12) = 1;
-        delay_us(half);
-        GPIO_PDIO(PORTA, 12) = 0;
-        delay_us(half);
+    if (freq < BEEP_MIN_HZ)
+        freq = BEEP_MIN_HZ;
+    if (freq > BEEP_MAX_HZ)
+        freq = BEEP_MAX_HZ;
+    if (ms > BEEP_MAX_MS)
+        ms = BEEP_MAX_MS;
+    uint32_t periods = (ms * freq + 500) / 1000;
+    if (ms && !periods)
+        periods = 1;
+    uint32_t half = hclk / 2 / freq, n = 0, last = SYST_CVR;
+
+    for (uint32_t i = 2 * periods; i; i--) {
+        GPIO_PDIO(PORTA, 12) = !(i & 1);
+        while (n < half)
+            n += cycles_since(&last);
+        n -= half;              /* the next half is shorter if this was late */
     }
 }
 
 /* ---- resistive touch: layer A = PA0/PA2, layer B = PA1/PA3 (pull-up) ---- */
+
+/* The accuracy of the touch was measured on the display with a delay of 100
+ * that lasts about 300 us in the simulator. It stays about that long. */
+#define TOUCH_SETTLE_US 330
 
 static void touch_mode(uint32_t pmd, uint32_t analog, int hi, int lo)
 {
@@ -285,17 +321,17 @@ static uint16_t adc_read(int ch)
 static int touch_read(uint16_t *a, uint16_t *b)
 {
     touch_idle();
-    delay_us(100);
+    delay_us(TOUCH_SETTLE_US);
     if (GPIO_PIN(PORTA) & (1u << 1))
         return 0;
     touch_mode(0x11, 1u << 1, 0, 2);
-    delay_us(100);
+    delay_us(TOUCH_SETTLE_US);
     *a = adc_read(1);
     touch_mode(0x44, 1u << 0, 1, 3);
-    delay_us(100);
+    delay_us(TOUCH_SETTLE_US);
     *b = adc_read(0);
     touch_idle();
-    delay_us(100);
+    delay_us(TOUCH_SETTLE_US);
     return !(GPIO_PIN(PORTA) & (1u << 1));
 }
 
@@ -383,19 +419,75 @@ static int rect_ok(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
            && x + w <= PANEL_W && y + h <= PANEL_H;
 }
 
-/* Reads the rest of a frame and the CRC; returns the status. */
-static int finish(uint16_t left, uint8_t *crc)
+/* Reads n bytes of the payload; returns 0 if they do not come. */
+static int get_payload(uint8_t *p, unsigned n, uint8_t *crc)
 {
+    int b;
+
+    while (n--) {
+        if ((b = rx_get()) < 0)
+            return 0;
+        *p++ = b;
+        *crc = crc8(*crc, b);
+    }
+    return 1;
+}
+
+/* Reads the rest of a frame and the CRC. st is what the payload deserves so
+ * far. All commands end their frame here, so that errors always count in the
+ * same order: no answer to half a frame, then a wrong CRC, then st. */
+static int finish(uint16_t left, uint8_t *crc, int st)
+{
+    int b;
+
     while (left--) {
-        int b = rx_get();
-        if (b < 0)
+        if ((b = rx_get()) < 0)
             return ST_TIMEOUT;
         *crc = crc8(*crc, b);
     }
-    int c = rx_get();
-    if (c < 0)
+    if ((b = rx_get()) < 0)
         return ST_TIMEOUT;
-    return c == *crc ? ST_OK : ST_CRC;
+    return b == *crc ? st : ST_CRC;
+}
+
+/* The next three read the payload after the rectangle and the CRC, and
+ * stream the pixels straight into the window on the panel. At the end of the
+ * window the panel would start again at its top, so pixels that are too many
+ * are not drawn. */
+
+static int blit_raw(uint16_t len, uint32_t pixels, uint8_t *crc)
+{
+    int st = len == pixels * 2 ? ST_OK : ST_ARGS, lo, hi;
+    uint16_t extra = len > pixels * 2 ? len - pixels * 2 : 0;
+
+    for (len -= extra; len >= 2; len -= 2) {
+        if ((lo = rx_get()) < 0 || (hi = rx_get()) < 0)
+            return ST_TIMEOUT;
+        *crc = crc8(crc8(*crc, lo), hi);
+        panel_pixel(lo | (hi << 8));
+    }
+    return finish(len + extra, crc, st);
+}
+
+static int blit_rle(uint16_t len, uint32_t pixels, uint8_t *crc)
+{
+    int st = ST_OK, b, lo, hi;
+
+    for (; len >= 3; len -= 3) {
+        if ((b = rx_get()) < 0 || (lo = rx_get()) < 0 || (hi = rx_get()) < 0)
+            return ST_TIMEOUT;
+        *crc = crc8(crc8(crc8(*crc, b), lo), hi);
+        uint32_t n = b + 1;
+        if (n > pixels) {
+            st = ST_ARGS;
+            n = pixels;
+        }
+        pixels -= n;
+        panel_repeat(lo | (hi << 8), n);
+    }
+    if (len || pixels)
+        st = ST_ARGS;
+    return finish(len, crc, st);
 }
 
 /* BLIT_PAL: palette size (1, at most 128), palette (2 bytes per colour),
@@ -406,30 +498,26 @@ static int finish(uint16_t left, uint8_t *crc)
  *                   | b) + 1)
  *   0xFF, lo, hi    one pixel of this colour
  * Anti-aliased text makes single pixels of a few colours, which cost one
- * byte here instead of three with BLIT_RLE. Reads the payload after the
- * rectangle up to, not including, the CRC. */
+ * byte here instead of three with BLIT_RLE. */
 static int blit_pal(uint16_t len, uint32_t pixels, uint8_t *crc)
 {
     static uint16_t pal[128];
-    int st = ST_OK, b, n_pal;
+    int st = ST_OK, b, lo, hi, n_pal;
     uint16_t last = 0;
 
-    if (len < 1 || (n_pal = rx_get()) < 0)
-        return len < 1 ? ST_ARGS : ST_TIMEOUT;
+    if (len < 1)
+        return finish(0, crc, ST_ARGS);
+    if ((n_pal = rx_get()) < 0)
+        return ST_TIMEOUT;
     *crc = crc8(*crc, n_pal);
     len--;
     if (n_pal > 128 || len < 2 * n_pal) {
         n_pal = 0;
         st = ST_ARGS;
     }
-    for (int i = 0; i < n_pal; i++) {
-        int lo = rx_get(), hi = rx_get();
-        if (lo < 0 || hi < 0)
-            return ST_TIMEOUT;
-        *crc = crc8(crc8(*crc, lo), hi);
-        pal[i] = lo | (hi << 8);
-        len -= 2;
-    }
+    if (!get_payload((uint8_t *)pal, 2 * n_pal, crc))
+        return ST_TIMEOUT;
+    len -= 2 * n_pal;
     while (len && st == ST_OK) {
         if ((b = rx_get()) < 0)
             return ST_TIMEOUT;
@@ -437,21 +525,21 @@ static int blit_pal(uint16_t len, uint32_t pixels, uint8_t *crc)
         len--;
         uint32_t n = 1;
         if (b < 0x80) {
-            if (b >= n_pal)
+            if (b >= n_pal) {
                 st = ST_ARGS;
-            last = pal[b & 0x7F];
+                break;
+            }
+            last = pal[b];
         } else if (b < 0xC0) {
             n = (b & 0x3F) + 1;
         } else if (b < 0xE0 && len >= 1) {
-            int b2 = rx_get();
-            if (b2 < 0)
+            if ((lo = rx_get()) < 0)
                 return ST_TIMEOUT;
-            *crc = crc8(*crc, b2);
+            *crc = crc8(*crc, lo);
             len--;
-            n = (((uint32_t)b & 0x1F) << 8 | b2) + 1;
+            n = (((uint32_t)b & 0x1F) << 8 | lo) + 1;
         } else if (b == 0xFF && len >= 2) {
-            int lo = rx_get(), hi = rx_get();
-            if (lo < 0 || hi < 0)
+            if ((lo = rx_get()) < 0 || (hi = rx_get()) < 0)
                 return ST_TIMEOUT;
             *crc = crc8(crc8(*crc, lo), hi);
             len -= 2;
@@ -469,62 +557,32 @@ static int blit_pal(uint16_t len, uint32_t pixels, uint8_t *crc)
     }
     if (st == ST_OK && pixels)
         st = ST_ARGS;
-    int f = finish(len, crc);
-    return f != ST_OK ? f : st;
+    return finish(len, crc, st);
 }
 
-/* BLIT and BLIT_RLE stream their pixels straight into the panel. */
 static int do_blit(uint8_t cmd, uint16_t len, uint8_t *crc)
 {
-    uint8_t h[8];
-    int b, st = ST_OK;
+    uint8_t p[8];
+    int st;
 
-    if (len < 8)
-        return finish(len, crc) == ST_OK ? ST_ARGS : ST_CRC;
-    for (int i = 0; i < 8; i++) {
-        if ((b = rx_get()) < 0)
-            return ST_TIMEOUT;
-        h[i] = b;
-        *crc = crc8(*crc, b);
-    }
-    len -= 8;
-    uint16_t x = get16(h), y = get16(h + 2), w = get16(h + 4), hh = get16(h + 6);
-    uint32_t pixels = (uint32_t)w * hh;
-    if (!rect_ok(x, y, w, hh))
-        return finish(len, crc) == ST_OK ? ST_ARGS : ST_CRC;
-    panel_window(x, y, w, hh);
-    if (cmd == CMD_BLIT) {
-        if (len != pixels * 2)
-            st = ST_ARGS;
-        while (len >= 2) {
-            int lo = rx_get(), hi = rx_get();
-            if (lo < 0 || hi < 0) {
-                panel_end();
-                return ST_TIMEOUT;
-            }
-            *crc = crc8(crc8(*crc, lo), hi);
-            panel_pixel(lo | (hi << 8));
-            len -= 2;
-        }
-    } else if (cmd == CMD_BLIT_PAL) {
+    if (len < sizeof(p))
+        return finish(len, crc, ST_ARGS);
+    if (!get_payload(p, sizeof(p), crc))
+        return ST_TIMEOUT;
+    len -= sizeof(p);
+    uint16_t x = get16(p), y = get16(p + 2), w = get16(p + 4), h = get16(p + 6);
+    uint32_t pixels = (uint32_t)w * h;
+    if (!rect_ok(x, y, w, h))
+        return finish(len, crc, ST_ARGS);
+    panel_window(x, y, w, h);
+    if (cmd == CMD_BLIT)
+        st = blit_raw(len, pixels, crc);
+    else if (cmd == CMD_BLIT_RLE)
+        st = blit_rle(len, pixels, crc);
+    else
         st = blit_pal(len, pixels, crc);
-        panel_end();
-        return st;
-    } else {
-        while (len >= 3) {
-            int n = rx_get(), lo = rx_get(), hi = rx_get();
-            if (n < 0 || lo < 0 || hi < 0) {
-                panel_end();
-                return ST_TIMEOUT;
-            }
-            *crc = crc8(crc8(crc8(*crc, n), lo), hi);
-            panel_repeat(lo | (hi << 8), (uint32_t)n + 1);
-            len -= 3;
-        }
-    }
     panel_end();
-    int f = finish(len, crc);
-    return f != ST_OK ? f : st;
+    return st;
 }
 
 static void handle_frame(void)
@@ -545,20 +603,11 @@ static void handle_frame(void)
             reply(cmd, st, 0, 0);
         return;
     }
-    if (len > sizeof(p)) {
-        st = finish(len, &crc);
-        if (st != ST_TIMEOUT)
-            reply(cmd, ST_ARGS, 0, 0);
+    /* of a longer payload p holds the start; the commands check len */
+    uint16_t kept = len < sizeof(p) ? len : sizeof(p);
+    if (!get_payload(p, kept, &crc))
         return;
-    }
-    for (uint16_t i = 0; i < len; i++) {
-        int b = rx_get();
-        if (b < 0)
-            return;
-        p[i] = b;
-        crc = crc8(crc, b);
-    }
-    st = finish(0, &crc);
+    st = finish(len - kept, &crc, ST_OK);
     if (st == ST_TIMEOUT)
         return;
     if (st != ST_OK) {
@@ -600,7 +649,7 @@ static void handle_frame(void)
         break;
     }
     case CMD_RAW:
-        if (len < 1) {
+        if (len < 1 || len > sizeof(p)) {
             reply(cmd, ST_ARGS, 0, 0);
             break;
         }
@@ -618,26 +667,31 @@ static void handle_frame(void)
         beep(get16(p), get16(p + 2));
         reply(cmd, ST_OK, 0, 0);
         break;
-    case CMD_TEXT:
-        /* x, y, scale, fg, bg, then the text (no terminator) */
-        if (len < 10 || len > 60) {
+    case CMD_TEXT: {
+        /* x, y, scale, fg, bg, then the text (no terminator). A line that
+         * is too long ends at the right edge, but in height it has to fit:
+         * outside the screen the panel may draw anywhere. */
+        uint16_t x = get16(p), y = get16(p + 2), n = len - 9;
+        uint8_t scale = p[4];
+        char s[52];
+        if (len < 10 || n >= sizeof(s) || !rect_ok(x, y, 1, 8 * scale)) {
             reply(cmd, ST_ARGS, 0, 0);
             break;
         }
-        {
-            char s[52];
-            uint16_t n = len - 9;
-            for (uint16_t i = 0; i < n; i++)
-                s[i] = p[9 + i];
-            s[n] = 0;
-            uint16_t end = panel_text(get16(p), get16(p + 2), s, p[4],
-                                      get16(p + 5), get16(p + 7));
-            out[0] = end & 0xFF;
-            out[1] = end >> 8;
-            reply(cmd, ST_OK, out, 2);
-        }
+        for (uint16_t i = 0; i < n; i++)
+            s[i] = p[9 + i];
+        s[n] = 0;
+        x = panel_text(x, y, s, scale, get16(p + 5), get16(p + 7));
+        out[0] = x & 0xFF;
+        out[1] = x >> 8;
+        reply(cmd, ST_OK, out, 2);
         break;
+    }
     case CMD_BOOTLOADER:
+        if (len > sizeof(p)) {  /* must be a mistake: do not restart for it */
+            reply(cmd, ST_ARGS, 0, 0);
+            break;
+        }
         /* Answer first (reply() waits for USB), then restart into the
          * bootloader in the LDROM; the reset also drops the USB link. */
         reply(cmd, ST_OK, 0, 0);
