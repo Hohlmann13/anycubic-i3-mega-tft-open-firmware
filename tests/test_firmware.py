@@ -498,6 +498,15 @@ class LinkTest(FirmwareTest):
                 self.assertPing(ping, 0x29 | lost)
                 np.testing.assert_array_equal(result.picture, pattern)
 
+    def test_empty_packet_is_not_a_byte(self):
+        """The answer goes to the link the last byte came from."""
+        # 4 bytes over USB, one over the UART, an empty packet
+        result = self.simulate([PING], packet=4, gap=5000, uart_noise=1, empty=2,
+                               configure_after=2)
+        self.assertEqual(result.packets, 2)
+        last_from_usb = chipsim.Elf(elf_of(IMAGE)).symbols["rx_from_usb"] - 0x20000000
+        self.assertEqual(result.sram[last_from_usb], 0)
+
     def test_repeated_usb_packets(self):
         """A computer that misses an ACK sends its packet again. Taken for a new
         one it would shift the rest of the frame."""
@@ -586,6 +595,48 @@ class ToneTest(FirmwareTest):
         result = self.simulate([beep(*tone) for tone in tones])
         for got, tone in zip(result.answers, [(10, 100), (20 / 3, 300), (1, 5000), (0, 0)]):
             np.testing.assert_allclose(self.tone(result, got), tone, rtol=0.01)
+
+
+class SpeedTest(FirmwareTest):
+    """The firmware decides how fast the pictures come, not USB, so it must not
+    get slower by accident. Every limit also has to hold on a chip that is
+    slower than what was measured ("pessimistic")."""
+    HOSTS = [(model, timing) for model in ("pi", "pc") for timing in ("calibrated", "pessimistic")]
+    # ms for the same page with firmware 0.4.0 at these hosts, simulated as well
+    PAGE_0_4_0 = [163.3, 192.6, 167.8, 208.9]
+
+    @classmethod
+    def setUpClass(cls):
+        pictures = {"raw": chipsim.bridge_frames([testpics.noise(1)], "raw")[0],
+                    "page": chipsim.bridge_frames([testpics.page(0)])[0]}
+        requests = {name: [request for request, _ in frames] for name, frames in pictures.items()}
+        cls.raw_size = sum(map(len, requests["raw"]))
+        jobs = {(name, *host): ((IMAGE, requests[name], *host), {})
+                for name in requests for host in cls.HOSTS}
+        # somebody else asks for the descriptors meanwhile
+        jobs.update({("control", *host): ((IMAGE, requests["raw"], *host), {"control_noise": 1000})
+                     for host in cls.HOSTS})
+        cls.results = chipsim.run_all(jobs)
+
+    def test_raw_pixels(self):
+        for model, timing in self.HOSTS:
+            speed = self.raw_size / self.results["raw", model, timing].total_ms     # KB/s
+            self.assertGreater(speed, 500 if timing == "calibrated" else 400, (model, timing))
+        # A Pi waits 1 ms after every NAK; 0.4.0 made it wait after every other
+        # packet.
+        result = self.results["raw", "pi", "calibrated"]
+        self.assertLess(result.naks / result.packets, 0.1)
+
+    def test_page(self):
+        for host, before in zip(self.HOSTS, self.PAGE_0_4_0):
+            self.assertLess(self.results[("page", *host)].total_ms, before / 1.6, host)
+
+    def test_interrupts_wait_only_briefly(self):
+        # The FIFO of the UART is full after 160 us at 1 Mbaud. The longest wait
+        # is for a control transfer and a packet that are handled together.
+        for name, result in self.results.items():
+            self.assertSound(result)
+            self.assertLess(result.blocked / 48, 80, name)
 
 
 def random_rect(random):

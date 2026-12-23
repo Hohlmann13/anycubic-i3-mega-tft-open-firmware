@@ -288,8 +288,7 @@ void usb_rx_kick(void)
         rx_use(rx_seg == HW_BULK_OUT ? RX_ALT : HW_BULK_OUT);
         USB_MXPLD(HW_BULK_OUT) = PKT;
     }
-    for (unsigned i = 0; i < n; i++)
-        usb_rx_put(b[i]);
+    usb_rx_write(b, n);
     if (!early)
         USB_MXPLD(HW_BULK_OUT) = PKT;
 #endif
