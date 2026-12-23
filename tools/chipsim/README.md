@@ -59,11 +59,14 @@ must not happen on the panel bus, like data lines that change while WR is low
 (`violations`), windows for pixels that do not lie on the panel
 (`bad_windows`), and bytes that the UART lost (`uart_overruns`). The SRAM starts
 with random content, as after power-on, `stack_low` is the lowest stack
-pointer of the run, and `ports` tells how the pins are set up at its end.
+pointer of the run, `blocked` is the longest time in which an interrupt had to
+wait, in cycles, and `ports` tells how the pins are set up at the end.
 
 For the panel bus the result has the shortest times in CPU cycles (48 MHz, so
 20.8 ns each), for commands and pixels separately and for each request: WR
-low, WR high, WR period, data lines stable before and after the rising edge.
+low, WR high, WR period, data lines stable before the rising edge (`setup`) and
+after it (`hold`), RS and CS stable before the falling edge (`select_setup`) and
+after the rising one (`select_hold`).
 
 ## Timing
 
@@ -116,8 +119,11 @@ model is up to that time too slow.
   and brightness.
 * **Real USB hosts.** Host controllers and drivers schedule in their own way,
   hubs and other devices share the bus, packets get lost. The model has three
-  delays (pause between packets, retry after a NAK, fetching the answer).
-  Suspend, resume and a pulled plug are missing.
+  delays (pause between packets, retry after a NAK, fetching the answer). It
+  can also send small, empty and repeated packets, reset the bus or configure
+  the display again in the middle of a frame, and make control transfers or
+  send bytes over the UART at the same time. Suspend, resume and a pulled plug
+  are missing.
 * **The analog side of the touch foil**: settling, noise, pressure. The model
   has ideal voltages. It also does not check that the ADC gets the pause it
   needs between two conversions.

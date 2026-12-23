@@ -1,6 +1,6 @@
 # Builds the MEL007 firmware (APROM), both bootloaders (LDROM) and the RAM
 # test on Windows. On Linux/macOS use the Makefile instead.
-# Optional: -Version "MEL007-FW 0.4.1-dev" to stamp another version string.
+# Optional: -Version "MEL007-FW 0.5.0-test" to stamp another version string.
 # This file may be distributed under the terms of the GNU GPLv3 license.
 param([string]$Version = "")
 $ErrorActionPreference = "Stop"
@@ -38,7 +38,8 @@ function Build($name, $ld, $sources, $limit, $extra = @()) {
     if ($size -gt $limit) { throw "$name does not fit" }
 }
 
-Build "mel007" "flash.ld" @("startup.c", "main.c", "clock.c", "panel.c", "usb_cdc.c") 32768
+# -O2 comes after -Os and wins: here speed counts, not size.
+Build "mel007" "flash.ld" @("startup.c", "main.c", "clock.c", "panel.c", "usb_cdc.c") 32768 @("-O2")
 # boot.bin: UART (J1) only, shows a progress bar on the screen.
 Build "boot" "boot.ld" @("startup.c", "boot.c", "clock.c", "panel.c") 4096 @("-DNO_IRQ_VECTORS")
 # boot_usb.bin: UART and USB, the recommended bootloader. -flto makes the

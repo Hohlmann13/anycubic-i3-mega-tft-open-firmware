@@ -49,6 +49,11 @@ class Options
     public double Fetch = 20;       // USB: until the host fetches an answer
     public int Packet = 64;         // USB: largest packet the host sends
     public int Repeat = 0;          // USB: send every n-th packet twice (lost ACK)
+    public int Empty = 0;           // USB: every n-th packet has no data (n > 1)
+    public int ResetAfter = 0;      // USB: reset the bus after n packets ...
+    public int ConfigureAfter = 0;  // USB: ... or only configure the display again
+    public int UartNoise = 0;       // USB: so many bytes come over the UART meanwhile
+    public int ControlNoise = 0;    // USB: so many control transfers between the packets
     public double Turn = 0;         // host: pause between answer and next request
 
     public double StartMs = -1;     // first request; -1: when the display is ready
@@ -74,6 +79,11 @@ class Options
         case "fetch": Fetch = value; break;
         case "packet": Packet = (int)value; break;
         case "repeat": Repeat = (int)value; break;
+        case "empty": Empty = (int)value; break;
+        case "reset_after": ResetAfter = (int)value; break;
+        case "configure_after": ConfigureAfter = (int)value; break;
+        case "uart_noise": UartNoise = (int)value; break;
+        case "control_noise": ControlNoise = (int)value; break;
         case "turn": Turn = value; break;
         case "start_ms": StartMs = value; break;
         case "limit_ms": LimitMs = value; break;
@@ -152,6 +162,7 @@ static class Program
         fields.Add("\"time\":" + Number(chip.Micros(chip.Now)));
         fields.Add("\"pc\":" + chip.Cpu.Address);
         fields.Add("\"stack_low\":" + chip.Cpu.StackLow);
+        fields.Add("\"blocked\":" + chip.Cpu.LongestBlocked);
         fields.Add("\"answers\":" + List(chip.Host.Answers.Select(AnswerFields)));
         fields.Add("\"start_bus\":" + Timing(chip.Host.StartBus));
         fields.Add("\"violations\":" + List(panel.Violations.Select(Text)));

@@ -3,7 +3,7 @@
 # use build.ps1.
 #
 #   make                                 all images into build/
-#   make VERSION="MEL007-FW 0.4.1-dev"   stamp another version string
+#   make VERSION="MEL007-FW 0.5.0-test"  stamp another version string
 #   make CROSS=/opt/arm/bin/arm-none-eabi-
 #   make EXTRA=-Werror                   more compiler flags
 #   make analyze                         static analysis, stops at a finding
@@ -21,6 +21,8 @@ CFLAGS := -mcpu=cortex-m0 -mthumb -Os -ffreestanding -nostdlib \
           -Wl,--gc-sections -Wall -Wextra -g -include $(B)/fw_version.h $(EXTRA)
 
 FW_SRC       := startup.c main.c clock.c panel.c usb_cdc.c
+# comes after -Os and wins: here speed counts, not size
+FW_DEF       := -O2
 BOOT_SRC     := startup.c boot.c clock.c panel.c
 BOOT_USB_SRC := startup.c boot.c clock.c usb_cdc.c
 BOOT_DEF     := -DNO_IRQ_VECTORS
@@ -42,7 +44,7 @@ $(B)/fw_version.h: FORCE | $(B)
 	fi; cmp -s $@.tmp $@ || mv $@.tmp $@; rm -f $@.tmp
 
 $(B)/mel007.elf: $(FW_SRC) $(HEADERS) flash.ld $(B)/fw_version.h
-	$(CC) $(CFLAGS) -T flash.ld -o $@ $(FW_SRC) -lgcc
+	$(CC) $(CFLAGS) $(FW_DEF) -T flash.ld -o $@ $(FW_SRC) -lgcc
 
 # boot.bin: UART (J1) only, shows a progress bar on the screen.
 $(B)/boot.elf: $(BOOT_SRC) $(HEADERS) boot.ld $(B)/fw_version.h
@@ -68,7 +70,7 @@ $(B):
 ANALYZE := $(CC) $(CFLAGS) -fanalyzer -Werror -S -o /dev/null
 
 analyze: $(B)/fw_version.h
-	for f in $(FW_SRC) ramtest.c; do $(ANALYZE) $$f || exit 1; done
+	for f in $(FW_SRC) ramtest.c; do $(ANALYZE) $(FW_DEF) $$f || exit 1; done
 	for f in $(BOOT_SRC); do $(ANALYZE) $(BOOT_DEF) $$f || exit 1; done
 	for f in $(BOOT_USB_SRC); do $(ANALYZE) $(BOOT_USB_DEF) $$f || exit 1; done
 

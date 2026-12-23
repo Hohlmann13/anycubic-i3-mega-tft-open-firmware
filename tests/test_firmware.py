@@ -101,6 +101,12 @@ def text(x, y, scale, string, color=WHITE, background=0):
                  struct.pack("<HHBHH", x, y, scale, color, background) + string)
 
 
+def pixels_of(request):
+    """How many pixels a frame with a rectangle draws."""
+    _, _, w, h = struct.unpack_from("<4H", request, 4)
+    return w * h
+
+
 def describe(request):
     """A frame in words, for messages."""
     name = NAMES.get(request[1], "command %02X" % request[1])
@@ -124,9 +130,12 @@ class FirmwareTest(unittest.TestCase):
         self.assertSound(result)
         return result
 
-    def assertSound(self, result):
+    def assertSound(self, result, waits=True):
+        """waits=False: the host has sent the next frame before the answer, so
+        the firmware may already draw again when the answer arrives."""
         self.assertIsNone(result.error)
-        self.assertEqual(result.violations, [])
+        self.assertEqual([text for text in result.violations
+                          if waits or "still selected after an answer" not in text], [])
         self.assertEqual(result.ignored_writes, [])
         self.assertEqual(result.uart_overruns, 0)
         self.assertEqual(result.pixels_outside, 0)
@@ -191,15 +200,12 @@ class PictureTest(FirmwareTest):
             ("raw", "pi", "calibrated"), ("raw", "uart", "calibrated"),
             ("raw", "pc", "no waits")]
 
-    # Limits for the panel bus in CPU cycles of 20.8 ns. The controller of the
-    # panel is unknown, so no data sheet allows less. They have to hold without
-    # any wait states, which is faster than the chip can be.
-    LIMITS = {"low": 3, "high": 2, "period": 5, "setup": 3}
-    # These loops do not reach the limit on their own: WR is low, and the data
-    # lines are stable before it rises, for two cycles. Only the wait state of
-    # the GPIO makes it three on the chip (tools/chipsim/README.md, "Timing").
-    # Whoever changes that code also takes it out of this list.
-    TWO_CYCLES = {"commands", "start screen", "FILL", "TEXT"}
+    # Limits for the panel bus in CPU cycles of 20.8 ns, see WR_HOLD() in
+    # panel.h. The controller of the panel is unknown, so no data sheet allows
+    # less. They have to hold without any wait states, which is faster than the
+    # chip can be.
+    LIMITS = {"low": 3, "high": 2, "period": 5, "setup": 3, "hold": 3,
+              "select_setup": 3, "select_hold": 3}
 
     @classmethod
     def setUpClass(cls):
@@ -221,10 +227,15 @@ class PictureTest(FirmwareTest):
             + sum(chipsim.bridge_frames(pictures, encoding), [])
 
     def test_pictures_are_exact(self):
+        start = self.simulate([]).pixels
         for run, result in self.results.items():
             with self.subTest(run):
                 self.assertSound(result)
                 self.check(self.frames[run[0]], result, *run[1:])
+                # Pixels that are too many start again at the top of the
+                # rectangle, where the picture does not always show them.
+                self.assertEqual(result.pixels - start,
+                                 sum(pixels_of(request) for request, _ in self.frames[run[0]]))
                 # 0x02 would be a receive overflow, 0x08 is the USB host
                 self.assertPing(result.answers[-1].raw, 0x21 if run[1] == "uart" else 0x29)
 
@@ -255,7 +266,7 @@ class PictureTest(FirmwareTest):
             display.fb[y[0], x[0]])
 
     def test_bus_timing(self):
-        for timing, two_cycles in ("calibrated", set()), ("no waits", self.TWO_CYCLES):
+        for timing in "calibrated", "no waits":
             with self.subTest(timing):
                 shortest = self.shortest_times(timing)
                 self.assertLessEqual({"commands", "start screen", "FILL", "TEXT", "BLIT",
@@ -263,9 +274,7 @@ class PictureTest(FirmwareTest):
                 too_short = {what for what, times in shortest.items()
                              for field, limit in self.LIMITS.items()
                              if getattr(times, field) < limit}
-                self.assertEqual(too_short, two_cycles, shortest)
-                for what in too_short:
-                    self.assertGreaterEqual(min(shortest[what].low, shortest[what].setup), 2)
+                self.assertEqual(too_short, set(), shortest)
 
     def shortest_times(self, timing):
         """{what the firmware writes to the panel: BusTiming}"""
@@ -366,9 +375,16 @@ class CommandTest(FirmwareTest):
         np.testing.assert_array_equal(result.picture, expected)
         self.assertEqual(result.answers[1].payload, struct.pack("<H", 124))
 
+    def test_fill_draws_each_pixel_once(self):
+        # the picture would not show pixels that are too many
+        fills = [fill(3, 5, w, h, RED) for h in (1, 2) for w in range(1, 21)] + [CLEAR]
+        start = self.simulate([]).pixels
+        self.assertEqual(self.simulate(fills).pixels - start, sum(map(pixels_of, fills)))
+
     def test_fill_is_not_slower(self):
-        # 43 to 44 ms on the display (docs/protocol.md, "Measurements")
-        self.assertLess(self.simulate([CLEAR]).answers[0].ms, 45)
+        # 25 ms simulated; up to 0.4.0 it was 42 ms, like on the display
+        # (docs/protocol.md, "Measurements", and test_chipsim.py)
+        self.assertLess(self.simulate([CLEAR]).answers[0].ms, 28)
 
     def test_without_crystal(self):
         # only the UART works then, from the RC oscillator
@@ -419,7 +435,95 @@ class CommandTest(FirmwareTest):
 
 
 class LinkTest(FirmwareTest):
-    """What can go wrong between the computer and the display."""
+    """Computers that are faster, slower or stranger than the models of the PC
+    and the Pi: every byte arrives once, and nothing gets stuck."""
+
+    TIMINGS = [
+        {"gap": 0, "nak": 0}, {"gap": 0, "nak": 100}, {"gap": 50, "nak": 1000},
+        {"gap": 0, "packet": 1}, {"packet": 7, "nak": 1000}, {"gap": 0, "packet": 63},
+        {"gap": 0, "repeat": 2}, {"gap": 0, "empty": 2},
+        {"gap": 10, "nak": 300, "packet": 50, "repeat": 3, "empty": 5},
+        {"gap": 0, "control_noise": 1000}, {"nak": 1000, "packet": 9, "control_noise": 1000},
+    ]
+
+    def test_any_timing(self):
+        page = testpics.page(0)
+        frames = [(CLEAR, chipsim.picture_crc(testpics.solid(0)))] \
+            + sum(chipsim.bridge_frames([page, *random_updates(page, 8)]), [])
+        requests = [request for request, _ in frames]
+        for number, result in chipsim.run_all({
+                n: ((IMAGE, requests, "pc"), options)
+                for n, options in enumerate(self.TIMINGS)}).items():
+            with self.subTest(self.TIMINGS[number]):
+                self.assertSound(result)
+                self.assertEqual([got.raw for got in result.answers],
+                                 [answer(request[1]) for request in requests])
+                self.assertEqual([got.picture_crc for got in result.answers],
+                                 [crc for _, crc in frames])
+                # the same request always got the same reply
+                self.assertEqual(set(result.transfers), set(result.control.items()))
+
+    def test_many_frames_at_once(self):
+        """The host does not wait for the answers. While the screen is filled,
+        the receive ring gets full and a packet has to wait, and then frames
+        end at every possible place."""
+        random = np.random.RandomState(1)
+        picture, frames = testpics.solid(0).copy(), [CLEAR]
+        for _ in range(60):
+            w, h = random.randint(1, 12, 2)
+            x, y = random.randint(400), random.randint(300)
+            picture[y:y + h, x:x + w] = pixels = random.randint(0, 65536, (h, w))
+            frames.append(frame(mh.CMD_BLIT, rect(x, y, w, h) + pixels.astype("<u2").tobytes()))
+        # every pause takes at least one answer
+        requests = [b"".join(frames)] + [chipsim.Request(timeout_ms=20)] * len(frames)
+        for model in "pc", "pi":
+            with self.subTest(model):
+                result = chipsim.run(IMAGE, requests, model)
+                self.assertSound(result, waits=False)
+                self.assertGreater(result.naks, 0)
+                self.assertEqual(b"".join(got.raw for got in result.answers),
+                                 b"".join(answer(request[1]) for request in frames))
+                np.testing.assert_array_equal(result.picture, picture)
+
+    def test_interrupted(self):
+        """The host resets the bus or configures the display again in the
+        middle of a frame, or bytes come over the UART at the same time. That
+        frame is lost, the next one works."""
+        pattern = ms.test_pattern()
+        good = [request for request, _ in chipsim.bridge_frames([pattern])[0]]
+        noise = chipsim.bridge_frames([testpics.noise(1)], "raw")[0][-1][0]
+        events = [{"uart_noise": count} for count in (1, 100, 5000, 20000)]
+        # 15 packets fit into the receive ring while the screen is filled, the
+        # 16th has to wait in the USB controller
+        events += [{event: packets} for event in ("reset_after", "configure_after")
+                   for packets in (1, 2, 15, 16, 17, 100, 101)]
+        events = [(CLEAR + noise, event) for event in events]
+        # A short last packet and the new configuration are both there before
+        # the firmware has copied the packet in front of them.
+        events += [((CLEAR + noise)[:8 * 64 + size], {"gap": 0, "configure_after": 9})
+                   for size in (1, 2, 4, 8)]
+        # the display is quiet again when the PING comes
+        rest = [chipsim.Request(timeout_ms=350)] * 3 + [PING] + good
+        jobs = {(model, n): ((IMAGE, [first] + rest, model), event)
+                for n, (first, event) in enumerate(events) for model in ("pc", "pi")}
+        for (model, n), result in chipsim.run_all(jobs).items():
+            first, event = events[n]
+            with self.subTest(model=model, bytes=len(first), **event):
+                self.assertSound(result, waits=False)
+                ping = result.answers[4].raw
+                # nothing holds the UART back when the ring is full
+                lost = ping[-2] & 0x02 if "uart_noise" in event else 0
+                self.assertPing(ping, 0x29 | lost)
+                np.testing.assert_array_equal(result.picture, pattern)
+
+    def test_empty_packet_is_not_a_byte(self):
+        """The answer goes to the link the last byte came from."""
+        # 4 bytes over USB, one over the UART, an empty packet
+        result = self.simulate([PING], packet=4, gap=5000, uart_noise=1, empty=2,
+                               configure_after=2)
+        self.assertEqual(result.packets, 2)
+        last_from_usb = chipsim.Elf(elf_of(IMAGE)).symbols["rx_from_usb"] - 0x20000000
+        self.assertEqual(result.sram[last_from_usb], 0)
 
     def test_repeated_usb_packets(self):
         """A computer that misses an ACK sends its packet again. Taken for a new
@@ -509,6 +613,53 @@ class ToneTest(FirmwareTest):
         result = self.simulate([beep(*tone) for tone in tones])
         for got, tone in zip(result.answers, [(10, 100), (20 / 3, 300), (1, 5000), (0, 0)]):
             np.testing.assert_allclose(self.tone(result, got), tone, rtol=0.01)
+
+
+class SpeedTest(FirmwareTest):
+    """The firmware decides how fast the pictures come, not USB, so it must not
+    get slower by accident. Every limit also has to hold on a chip that is
+    slower than what was measured ("pessimistic")."""
+    HOSTS = [(model, timing) for model in ("pi", "pc") for timing in ("calibrated", "pessimistic")]
+    # ms for the same page, and for a label of 100 x 30 on it, with firmware
+    # 0.4.0 at these hosts, simulated as well
+    PAGE_0_4_0 = [163.3, 192.6, 167.8, 208.9]
+    LABEL_0_4_0 = [10.7, 11.2, 8.1, 10.3]
+
+    @classmethod
+    def setUpClass(cls):
+        page = testpics.page(0)
+        pictures = {"raw": chipsim.bridge_frames([testpics.noise(1)], "raw")[0],
+                    "page": chipsim.bridge_frames([page])[0],
+                    "label": chipsim.bridge_frames([page, testpics.label_change(page)])[1]}
+        requests = {name: [request for request, _ in frames] for name, frames in pictures.items()}
+        cls.raw_size = sum(map(len, requests["raw"]))
+        jobs = {(name, *host): ((IMAGE, requests[name], *host), {})
+                for name in requests for host in cls.HOSTS}
+        # somebody else asks for the descriptors meanwhile
+        jobs.update({("control", *host): ((IMAGE, requests["raw"], *host), {"control_noise": 1000})
+                     for host in cls.HOSTS})
+        cls.results = chipsim.run_all(jobs)
+
+    def test_raw_pixels(self):
+        for model, timing in self.HOSTS:
+            speed = self.raw_size / self.results["raw", model, timing].total_ms     # KB/s
+            self.assertGreater(speed, 500 if timing == "calibrated" else 400, (model, timing))
+        # A Pi waits 1 ms after every NAK; 0.4.0 made it wait after every other
+        # packet.
+        result = self.results["raw", "pi", "calibrated"]
+        self.assertLess(result.naks / result.packets, 0.1)
+
+    def test_page_and_label(self):
+        for name, times in ("page", self.PAGE_0_4_0), ("label", self.LABEL_0_4_0):
+            for host, before in zip(self.HOSTS, times):
+                self.assertLess(self.results[(name, *host)].total_ms, before / 1.7, (name, host))
+
+    def test_interrupts_wait_only_briefly(self):
+        # The FIFO of the UART is full after 160 us at 1 Mbaud. The longest wait
+        # is for a control transfer and a packet that are handled together.
+        for name, result in self.results.items():
+            self.assertSound(result)
+            self.assertLess(result.blocked / 48, 80, name)
 
 
 def random_rect(random):

@@ -211,10 +211,11 @@ def bridge_frames(pictures, encoding="pal"):
 
 class BusTiming:
     """Shortest times on the panel bus in CPU cycles (None: never happened)."""
-    FIELDS = ("low", "high", "period", "setup", "hold")
+    FIELDS = ("low", "high", "period", "setup", "hold", "select_setup", "select_hold")
 
-    def __init__(self, values=(None,) * 5):
-        self.low, self.high, self.period, self.setup, self.hold = values
+    def __init__(self, values=(None,) * len(FIELDS)):
+        (self.low, self.high, self.period, self.setup, self.hold,
+         self.select_setup, self.select_hold) = values
 
     def __add__(self, other):
         def shortest(field):
@@ -257,6 +258,9 @@ class Result:
         self.ms = fields["time"] / 1000             # simulated time
         self.pc = fields["pc"]
         self.stack_low = fields["stack_low"]        # lowest stack pointer
+        # Longest time without interrupts, in CPU cycles: in a handler or
+        # because the main program has turned them off.
+        self.blocked = fields["blocked"]
         self.answers = [Answer(a) for a in fields["answers"]]
         self.start_commands = BusTiming(fields["start_bus"]["commands"])
         self.start_pixels = BusTiming(fields["start_bus"]["pixels"])
@@ -277,8 +281,10 @@ class Result:
         self.packets = fields["packets"]
         self.naks = fields["naks"]
         self.uart_overruns = fields["uart_overruns"]
-        # USB control transfers in hex: request -> reply or "STALL"
-        self.control = dict(line.split(" ", 1) for line in fields["control"])
+        # USB control transfers in hex: (request, reply or "STALL") in the order
+        # they came, and the last reply to each request
+        self.transfers = [tuple(line.split(" ", 1)) for line in fields["control"]]
+        self.control = dict(self.transfers)
         self.profile = fields.get("profile")
         self.sram = base64.b64decode(fields["sram"])
         self.picture = np.frombuffer(base64.b64decode(fields["picture"]),

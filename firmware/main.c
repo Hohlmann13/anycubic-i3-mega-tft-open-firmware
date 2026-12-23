@@ -14,7 +14,7 @@
 #include "usb_cdc.h"
 
 #ifndef FW_VERSION
-#define FW_VERSION      "MEL007-FW 0.4.0"
+#define FW_VERSION      "MEL007-FW 0.5.0-dev"
 #endif
 #define UART_BAUD       1000000u
 #define MADCTL_DEFAULT  0x28            /* landscape, BGR */
@@ -129,10 +129,21 @@ unsigned usb_rx_space(void)
     return (rx_tail - rx_head - 1) & (RX_SIZE - 1);
 }
 
-void usb_rx_put(uint8_t b)
+/* One tight loop: the copy has to be over before the next packet is there
+ * (about 50 us), otherwise the host meets a NAK. */
+void usb_rx_write(const volatile uint8_t *b, unsigned n)
 {
+    const volatile uint8_t *end = b + n;
+    unsigned h = rx_head;
+
+    if (!n)                     /* an empty packet: no byte came over USB */
+        return;
+    while (b != end) {
+        rx_buf[h] = *b++;
+        h = (h + 1) & (RX_SIZE - 1);
+    }
+    rx_head = h;
     rx_from_usb = 1;
-    rx_store(b);
 }
 
 static void usb_kick(void)
@@ -157,19 +168,42 @@ static int rx_avail(void)
     return rx_head != rx_tail;
 }
 
-static int rx_get(void)
+/* The next byte of a frame, or -1 when none comes for FRAME_TIMEOUT.
+ *
+ * A packet that did not fit into the ring waits in the USB controller, and
+ * the host gets NAKs until it is fetched. rx_get() does that as soon as the
+ * ring is half empty: early enough that the ring does not run dry, and
+ * without a try after every byte. Nothing can get stuck:
+ *  - A packet only has to wait while fewer than 64 bytes are free, so there
+ *    are at least 960 bytes in the ring then.
+ *  - Only rx_get() takes bytes out, one at a time. The first call that finds
+ *    fewer than 512 takes the slow path, and the packet fits for sure.
+ * So while a packet waits, there are never fewer than 511 bytes in the ring:
+ * the main loop does not have to look for it, not even at the end of a frame.
+ * Bytes from the UART only add to them. A bus reset or a new configuration
+ * drops the packet and arms the endpoint again (data_reset() in usb_cdc.c). */
+static __attribute__((noinline)) int rx_get_slow(void)
 {
     uint32_t t = ms_ticks;
-    while (rx_head == rx_tail) {
-        if (usb_rx_pending)
-            usb_kick();
-        if ((uint32_t)(ms_ticks - t) > FRAME_TIMEOUT)
-            return -1;
-    }
-    uint8_t b = rx_buf[rx_tail];
-    rx_tail = (rx_tail + 1) & (RX_SIZE - 1);
+
     if (usb_rx_pending)
         usb_kick();
+    while (rx_head == rx_tail)
+        if ((uint32_t)(ms_ticks - t) > FRAME_TIMEOUT)
+            return -1;
+    uint8_t b = rx_buf[rx_tail];
+    rx_tail = (rx_tail + 1) & (RX_SIZE - 1);
+    return b;
+}
+
+static inline __attribute__((always_inline)) int rx_get(void)
+{
+    unsigned t = rx_tail, used = (rx_head - t) & (RX_SIZE - 1);
+
+    if (!used || (usb_rx_pending && used < RX_SIZE / 2))
+        return rx_get_slow();
+    uint8_t b = rx_buf[t];
+    rx_tail = (t + 1) & (RX_SIZE - 1);
     return b;
 }
 

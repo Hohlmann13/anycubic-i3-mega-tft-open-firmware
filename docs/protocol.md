@@ -73,7 +73,8 @@ wrong CRC or a missing answer the host has to draw the whole screen again.
 of the display is full, J1 does not. What arrives there while the display is
 drawing has to fit into this buffer of 1023 bytes, the rest is lost. One large
 plain area in a BLIT_RLE or BLIT_PAL is enough for that: 40 rows of one colour
-take about as long as 1000 bytes on the line (simulated). The frame then stays
+(70 since firmware 0.5.0) can take as long as 1000 bytes on the line (simulated,
+with a slow flash). The frame then stays
 incomplete and gets no answer, and the next PING says so in bit 1. Sending the
 same frame again does not help. So over J1
 
