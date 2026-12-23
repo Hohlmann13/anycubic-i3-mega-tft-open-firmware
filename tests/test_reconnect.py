@@ -574,6 +574,13 @@ class PortTest(LineTest):
                          "RESTARTED BY ITSELF AFTER A HANG (watchdog)\n")
         self.assertEqual(ping(), plain + ", tones in the background\n")
 
+    def test_beep_command(self):
+        for more, tone in (((), (200, 2700)), (("440",), (200, 440)),
+                           (("440", "500"), (500, 440))):
+            with mock.patch.object(sys, "argv", ["mel007_host.py", "/dev/mel007", "beep", *more]):
+                self.assertEqual(mh.main(), 0)
+            self.assertEqual(self.sim.beeps.pop(), tone)
+
     def test_beep(self):
         """Up to firmware 0.4.0 the answer comes when the tone is over."""
         dev = mh.Mel007("/dev/mel007")

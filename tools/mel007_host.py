@@ -8,6 +8,7 @@
 #   python tools/mel007_host.py PORT ping
 #   python tools/mel007_host.py PORT demo
 #   python tools/mel007_host.py PORT touch
+#   python tools/mel007_host.py PORT beep [HZ [MS]]
 #   python tools/mel007_host.py PORT flash firmware/build/mel007.bin
 #   python tools/mel007_host.py PORT rescue firmware/build/mel007.bin
 #
@@ -449,7 +450,8 @@ def main():
                     print("pressed a=%4d b=%4d" % (a, b))
                 time.sleep(0.05)
         elif cmd == "beep":
-            d.beep(200, 2700)
+            hz = int(sys.argv[3]) if len(sys.argv) > 3 else 2700
+            d.beep(int(sys.argv[4]) if len(sys.argv) > 4 else 200, hz)
         elif cmd == "bootloader":
             print(d.enter_bootloader())
         elif cmd == "run":
