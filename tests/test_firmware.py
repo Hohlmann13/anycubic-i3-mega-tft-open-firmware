@@ -124,9 +124,12 @@ class FirmwareTest(unittest.TestCase):
         self.assertSound(result)
         return result
 
-    def assertSound(self, result):
+    def assertSound(self, result, waits=True):
+        """waits=False: the host has sent the next frame before the answer, so
+        the firmware may already draw again when the answer arrives."""
         self.assertIsNone(result.error)
-        self.assertEqual(result.violations, [])
+        self.assertEqual([text for text in result.violations
+                          if waits or "still selected after an answer" not in text], [])
         self.assertEqual(result.ignored_writes, [])
         self.assertEqual(result.uart_overruns, 0)
         self.assertEqual(result.pixels_outside, 0)
@@ -420,7 +423,86 @@ class CommandTest(FirmwareTest):
 
 
 class LinkTest(FirmwareTest):
-    """What can go wrong between the computer and the display."""
+    """Computers that are faster, slower or stranger than the models of the PC
+    and the Pi: every byte arrives once, and nothing gets stuck."""
+
+    TIMINGS = [
+        {"gap": 0, "nak": 0}, {"gap": 0, "nak": 100}, {"gap": 50, "nak": 1000},
+        {"gap": 0, "packet": 1}, {"packet": 7, "nak": 1000}, {"gap": 0, "packet": 63},
+        {"gap": 0, "repeat": 2}, {"gap": 0, "empty": 2},
+        {"gap": 10, "nak": 300, "packet": 50, "repeat": 3, "empty": 5},
+        {"gap": 0, "control_noise": 1000}, {"nak": 1000, "packet": 9, "control_noise": 1000},
+    ]
+
+    def test_any_timing(self):
+        page = testpics.page(0)
+        frames = [(CLEAR, chipsim.picture_crc(testpics.solid(0)))] \
+            + sum(chipsim.bridge_frames([page, *random_updates(page, 8)]), [])
+        requests = [request for request, _ in frames]
+        for number, result in chipsim.run_all({
+                n: ((IMAGE, requests, "pc"), options)
+                for n, options in enumerate(self.TIMINGS)}).items():
+            with self.subTest(self.TIMINGS[number]):
+                self.assertSound(result)
+                self.assertEqual([got.raw for got in result.answers],
+                                 [answer(request[1]) for request in requests])
+                self.assertEqual([got.picture_crc for got in result.answers],
+                                 [crc for _, crc in frames])
+                # the same request always got the same reply
+                self.assertEqual(set(result.transfers), set(result.control.items()))
+
+    def test_many_frames_at_once(self):
+        """The host does not wait for the answers. While the screen is filled,
+        the receive ring gets full and a packet has to wait, and then frames
+        end at every possible place."""
+        random = np.random.RandomState(1)
+        picture, frames = testpics.solid(0).copy(), [CLEAR]
+        for _ in range(60):
+            w, h = random.randint(1, 12, 2)
+            x, y = random.randint(400), random.randint(300)
+            picture[y:y + h, x:x + w] = pixels = random.randint(0, 65536, (h, w))
+            frames.append(frame(mh.CMD_BLIT, rect(x, y, w, h) + pixels.astype("<u2").tobytes()))
+        # every pause takes at least one answer
+        requests = [b"".join(frames)] + [chipsim.Request(timeout_ms=20)] * len(frames)
+        for model in "pc", "pi":
+            with self.subTest(model):
+                result = chipsim.run(IMAGE, requests, model)
+                self.assertSound(result, waits=False)
+                self.assertGreater(result.naks, 0)
+                self.assertEqual(b"".join(got.raw for got in result.answers),
+                                 b"".join(answer(request[1]) for request in frames))
+                np.testing.assert_array_equal(result.picture, picture)
+
+    def test_interrupted(self):
+        """The host resets the bus or configures the display again in the
+        middle of a frame, or bytes come over the UART at the same time. That
+        frame is lost, the next one works."""
+        pattern = ms.test_pattern()
+        good = [request for request, _ in chipsim.bridge_frames([pattern])[0]]
+        noise = chipsim.bridge_frames([testpics.noise(1)], "raw")[0][-1][0]
+        events = [{"uart_noise": count} for count in (1, 100, 5000, 20000)]
+        # 15 packets fit into the receive ring while the screen is filled, the
+        # 16th has to wait in the USB controller
+        events += [{event: packets} for event in ("reset_after", "configure_after")
+                   for packets in (1, 2, 15, 16, 17, 100, 101)]
+        events = [(CLEAR + noise, event) for event in events]
+        # A short last packet and the new configuration are both there before
+        # the firmware has copied the packet in front of them.
+        events += [((CLEAR + noise)[:8 * 64 + size], {"gap": 0, "configure_after": 9})
+                   for size in (1, 2, 4, 8)]
+        # the display is quiet again when the PING comes
+        rest = [chipsim.Request(timeout_ms=350)] * 3 + [PING] + good
+        jobs = {(model, n): ((IMAGE, [first] + rest, model), event)
+                for n, (first, event) in enumerate(events) for model in ("pc", "pi")}
+        for (model, n), result in chipsim.run_all(jobs).items():
+            first, event = events[n]
+            with self.subTest(model=model, bytes=len(first), **event):
+                self.assertSound(result, waits=False)
+                ping = result.answers[4].raw
+                # nothing holds the UART back when the ring is full
+                lost = ping[-2] & 0x02 if "uart_noise" in event else 0
+                self.assertPing(ping, 0x29 | lost)
+                np.testing.assert_array_equal(result.picture, pattern)
 
     def test_repeated_usb_packets(self):
         """A computer that misses an ACK sends its packet again. Taken for a new
