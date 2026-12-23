@@ -148,24 +148,23 @@ class FirmwareTest(unittest.TestCase):
         self.assertQuiet(result)
 
     def assertQuiet(self, result):
-        """Only the start and BEEP make a noise, and the buzzer is off at the
-        end: left on, a current would flow through it all the time."""
-        edges = result.buzzer_edges
+        """Only the start and BEEP make a noise, and at the end the buzzer is
+        off and its pin a GPIO again: left on, a current would flow through it
+        all the time. So a run has to wait for its last tone."""
         self.assertTrue(result.buzzer_start)            # pulled up until the firmware starts
-        self.assertEqual(len(edges) % 2, 1, "the buzzer stays on")
-        for n, got in enumerate(result.answers):
-            if n == 0:
-                edges = edges[edges >= got.start_ms]
-            if got.command == mh.CMD_BEEP:
-                edges = edges[(edges < got.start_ms) | (edges > got.start_ms + got.ms)]
-        if result.answers:
-            self.assertEqual(edges.tolist(), [], "the buzzer pin moves without BEEP")
+        self.assertFalse(result.buzzer_on, "the buzzer stays on")
+        self.assertEqual(result.ports["A"].function & 1 << 12, 0, "PA12 stays with the PWM")
+        beeps = [got for got in result.answers if got.command == mh.CMD_BEEP]
+        for tone in result.tones[1:]:                   # it starts low for up to 5 ms
+            self.assertTrue(any(got.start_ms < tone.start_ms < got.start_ms + got.ms + 5.1
+                                for got in beeps), "%s without BEEP" % (tone,))
 
     def assertPing(self, raw, flags):
-        """raw is a whole answer to PING with exactly these flags."""
+        """raw is a whole answer to PING with exactly these flags, and with
+        FLAG_TONE, which is always set."""
         self.assertRegex(raw, rb"(?s)^\x5a\x01\x00..MEL007-FW [ -~]+\0..$")
         self.assertEqual(raw, answer(mh.CMD_PING, 0, raw[5:-1]))
-        self.assertEqual("%#04x" % raw[-2], "%#04x" % flags)
+        self.assertEqual("%#04x" % raw[-2], "%#04x" % (flags | mh.FLAG_TONE))
 
 
 def random_updates(picture, count):
@@ -565,61 +564,150 @@ class LinkTest(FirmwareTest):
 
 
 class ToneTest(FirmwareTest):
-    """What the buzzer plays: the edges on its pin."""
+    """BEEP plays in the background: the tones at the pin of the buzzer, and what
+    the display does meanwhile."""
 
     # the chip at both of its clocks, and with more and less wait states
     CHIPS = [("pc", "calibrated", {}), ("pc", "no waits", {}),
              ("uart", "calibrated", {"crystal": 0}), ("uart", "pessimistic", {"crystal": 0})]
+    # also with an interrupt between reading and writing GPA_MFP, which the end
+    # of a tone changes
+    TICKS = {}, {"tick_after_read": 0x50000030}
 
-    def tone(self, result, got):
-        """(ms, Hz) of the tone that a request started, (0, 0) without one"""
-        edges = result.buzzer_edges
-        # the first edge of all is the firmware switching the buzzer off
-        before = np.count_nonzero(edges < got.start_ms)
-        edges = edges[before:][edges[before:] <= got.start_ms + got.ms]
-        self.assertTrue(result.buzzer_start)
-        self.assertEqual((before % 2, len(edges) % 2), (1, 0), "the buzzer stays on")
-        if not len(edges):
-            return 0, 0
-        up, down = edges[::2], edges[1::2]
-        ms = down[-1] - up[0] + down[-1] - up[-1]       # with the last low half
-        self.assertAlmostEqual((down - up).sum() / ms, 0.5, delta=0.02)
-        return ms, 1000 * len(up) / ms
+    def play(self, tones, model="pc", timing="calibrated", meanwhile=b"", **options):
+        """Sends a BEEP for each (ms, Hz) and waits until it is over."""
+        requests = []
+        for ms, hz in tones:
+            requests += [beep(ms, hz), chipsim.Request(meanwhile, timeout_ms=min(ms, 2000) + 20)]
+        result = self.simulate(requests, model, timing, **options)
+        for got in result.answers[::2]:
+            self.assertEqual(got.raw, answer(mh.CMD_BEEP))
+            self.assertLess(got.ms, 0.5)                # does not wait for the tone
+        return result
+
+    def assertTone(self, tone, ms, hz):
+        """It lasts up to 1 ms longer than asked. When it ends in the low half of
+        a period, that half is not heard."""
+        self.assertAlmostEqual(tone.hz / hz, 1, delta=0.003)
+        self.assertAlmostEqual(tone.duty, 0.5, delta=0.02)
+        self.assertGreater(tone.ms, ms - 500 / hz - 0.01, tone)
+        self.assertLess(tone.ms, ms + 1.01, tone)
 
     def test_tones(self):
-        # the last four are not a whole number of periods
+        # the last ones are not a whole number of periods
         tones = [(200, 100), (100, 440), (100, 2700), (100, 5000),
-                 (100, 101), (100, 107), (100, 111), (150, 107)]
-        # bytes that arrive meanwhile interrupt the firmware, but not the tone
-        requests = [beep(*tone) + noise for tone in tones for noise in (b"", bytes(500))]
+                 (100, 101), (100, 107), (100, 111), (150, 107), (197, 100), (203, 100)]
         for model, timing, options in self.CHIPS:
-            with self.subTest(model=model, timing=timing, **options):
-                result = self.simulate(requests, model, timing, **options)
-                for n, got in enumerate(result.answers):
-                    ms, hz = tones[n // 2]
-                    sounds = 1000 / hz * round(ms * hz / 1000)
-                    self.assertAlmostEqual(sounds, ms, delta=0.05 * ms)
-                    np.testing.assert_allclose(self.tone(result, got), (sounds, hz), rtol=0.003)
+            for noise in b"", bytes(500):
+                with self.subTest(model=model, timing=timing, noise=len(noise), **options):
+                    start, *heard = self.play(tones, model, timing, noise, **options).tones
+                    self.assertTone(start, 60, 2700)
+                    self.assertEqual(len(heard), len(tones))
+                    for tone, asked in zip(heard, tones):
+                        self.assertTone(tone, *asked)
 
     def test_limits(self):
-        """No tone blocks the display for long. The model knows what sounds."""
+        """The model of the display knows what sounds."""
         asked = [(65535, 65535), (2001, 5001), (100, 99), (50, 1), (0, 440), (50, 0), (0, 0)]
-        requests = [beep(*tone) for tone in asked]
-        result = self.simulate([chipsim.Request(request, timeout_ms=2100) for request in requests])
-        self.assertEqual([got.raw for got in result.answers], [answer(mh.CMD_BEEP)] * len(asked))
+        heard = self.play(asked).tones[1:]
         model = Mel007Sim()
-        model.write(b"".join(requests))
+        model.write(b"".join(beep(*tone) for tone in asked))
         self.assertEqual(model.beeps, [(2000, 5000), (2000, 5000), (100, 100), (50, 100),
                                        (50, 2700)])
-        heard = [self.tone(result, got) for got in result.answers]
-        np.testing.assert_allclose([tone for tone in heard if tone[0]], model.beeps, rtol=0.01)
+        self.assertEqual(len(heard), len(model.beeps))
+        for tone, expected in zip(heard, model.beeps):
+            self.assertTone(tone, *expected)
 
     def test_short_tones(self):
-        """Whole periods, and at least one of them."""
-        tones = [(1, 100), (8, 300), (1, 5000), (0, 440)]
-        result = self.simulate([beep(*tone) for tone in tones])
-        for got, tone in zip(result.answers, [(10, 100), (20 / 3, 300), (1, 5000), (0, 0)]):
-            np.testing.assert_allclose(self.tone(result, got), tone, rtol=0.01)
+        """At least one period: a shorter tone could end before its first pulse."""
+        heard = self.play([(1, 100), (9, 100), (8, 300), (1, 300), (1, 5000), (0, 440)]).tones[1:]
+        self.assertEqual(len(heard), 5)
+        for tone, expected in zip(heard, [(10, 100), (10, 100), (8, 300), (4, 300), (1, 5000)]):
+            self.assertTone(tone, *expected)
+
+    def test_new_tone_replaces_the_old_one(self):
+        # (ms, Hz) and the time until the next one
+        tones = [((500, 1000), 50), ((100, 2700), 150), ((60, 2700), 50), ((300, 500), 320),
+                 ((2000, 440), 30), ((0, 0), 50), ((20, 5000), 5), ((0, 5000), 30)]
+        requests = [request for tone, wait in tones
+                    for request in (beep(*tone), chipsim.Request(timeout_ms=wait))]
+        heard = self.simulate(requests).tones[1:]
+        expected = [(min(ms, wait), hz) for (ms, hz), wait in tones if ms]
+        self.assertEqual(len(heard), len(expected))
+        for tone, (ms, hz) in zip(heard, expected):
+            self.assertAlmostEqual(tone.hz / hz, 1, delta=0.02)
+            self.assertAlmostEqual(tone.ms, ms, delta=1.1 + 500 / hz)
+
+    def test_beep_around_the_end_of_a_tone(self):
+        """The end of the old tone does not touch the new one."""
+        requests = []
+        for n in range(150):
+            requests += [beep(1, 1000), chipsim.Request(timeout_ms=0.1 + n / 70),
+                         beep(5, 4000), chipsim.Request(timeout_ms=8)]
+        for options in self.TICKS:
+            with self.subTest(**options):
+                new = [tone for tone in self.simulate(requests, **options).tones[1:]
+                       if tone.ms > 3]          # the old one lasts 2 ms at most
+                self.assertEqual(len(new), 150)
+                for tone in new:                # one pulse may be counted to the wrong tone
+                    self.assertAlmostEqual(tone.hz, 4000, delta=60)
+                    self.assertAlmostEqual(tone.ms, 5.5, delta=0.8)
+
+    def test_touch_around_the_end_of_a_tone(self):
+        """The touch switches its pins in the register that the end of a tone
+        changes, in an interrupt. Neither may undo what the other did."""
+        finger = (1000, 3000)
+        touch = chipsim.Request(frame(mh.CMD_TOUCH), touch=finger)
+        requests = []
+        for n in range(300):
+            requests += [beep(2 + n % 3, 5000), chipsim.Request(timeout_ms=n * 0.0137 % 1),
+                         touch, touch, touch, touch]
+        for options in self.TICKS:
+            with self.subTest(**options):
+                result = self.simulate(requests, **options)
+                self.assertEqual({got.payload for got in result.answers
+                                  if got.command == mh.CMD_TOUCH},
+                                 {struct.pack("<BHH", 1, *finger)})
+                heard = result.tones[1:]
+                self.assertEqual(len(heard), 300)
+                for n, tone in enumerate(heard):
+                    if options:                 # more ticks: the tones are shorter
+                        self.assertAlmostEqual(tone.hz, 5000, delta=100)
+                    else:
+                        self.assertTone(tone, 2 + n % 3, 5000)
+
+    def test_pictures_meanwhile(self):
+        """They are exact, and the tone keeps its length and pitch."""
+        page = testpics.page(0)
+        frames = [(CLEAR, chipsim.picture_crc(testpics.solid(0)))] \
+            + sum(chipsim.bridge_frames([page, *random_updates(page, 12)]), [])
+        requests = [request for request, _ in frames]
+        for model, timing in ("pi", "calibrated"), ("pc", "pessimistic"), ("uart", "calibrated"):
+            with self.subTest(model=model, timing=timing):
+                result = self.simulate([beep(2000, 440), *requests,
+                                        chipsim.Request(timeout_ms=2010)], model, timing)
+                first, *drawn, _ = result.answers
+                self.assertEqual([got.raw for got in drawn], [answer(r[1]) for r in requests])
+                self.assertEqual([got.picture_crc for got in drawn], [crc for _, crc in frames])
+                self.assertLess(drawn[-1].start_ms + drawn[-1].ms, first.start_ms + 2000)
+                _, tone = result.tones
+                self.assertTone(tone, 2000, 440)
+
+    def test_start_beep(self):
+        """The display does not wait for its end."""
+        tone, = self.simulate([]).tones
+        self.assertTone(tone, 60, 2700)
+        result = self.simulate([CLEAR, PING, chipsim.Request(timeout_ms=70)],
+                               start_ms=tone.start_ms + 2)
+        self.assertPing(result.answers[1].raw, 0x29)
+        self.assertLess(result.answers[1].start_ms, tone.start_ms + 50)
+        self.assertTone(result.tones[0], 60, 2700)
+
+    def test_bootloader_stops_the_tone(self):
+        result = self.simulate([beep(2000, 440), chipsim.Request(timeout_ms=50),
+                                frame(mh.CMD_BOOTLOADER), chipsim.Request(timeout_ms=5)])
+        self.assertEqual(result.reset_to, "LDROM")
+        self.assertTone(result.tones[1], 50, 440)
 
 
 class SpeedTest(FirmwareTest):
@@ -906,7 +994,8 @@ class ConformanceTest(FirmwareTest):
             with self.subTest(link):
                 self.assertSound(result)
                 version, *answers = result.answers
-                model = Mel007Sim(fw_name=version.payload[:-2].decode(), usb=link != "uart", pal=True)
+                model = Mel007Sim(fw_name=version.payload[:-2].decode(), usb=link != "uart", pal=True,
+                                  tone=True)
                 self.check(cases, iter(answers), model)
 
     def check(self, cases, answers, model):

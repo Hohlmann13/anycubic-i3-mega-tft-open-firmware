@@ -152,8 +152,10 @@ is not a panel signal.
 
 ## Buzzer
 
-PA12 drives Q1. PA12 has a pull-down (the base resistor). The firmware
-toggles it in software, for example 2.7 kHz.
+PA12 drives Q1. PA12 has a pull-down (the base resistor). The bootloader
+toggles it in software, and so did the firmware up to 0.4.0. Since 0.5.0 the
+firmware connects it to PWM channel 0 while a tone plays; the rest of the time
+it is a GPIO that drives low.
 
 ## Other pins
 

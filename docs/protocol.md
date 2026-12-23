@@ -101,7 +101,8 @@ same frame again does not help. So over J1
 PING flags: bit 0 = crystal running, bit 1 = receive buffer overflowed,
 bit 2 = the bootloader is answering, bit 3 = a USB host has configured the
 device, bit 4 = bootloader in rescue mode (finger at power-on), bit 5 =
-the firmware knows BLIT_PAL.
+the firmware knows BLIT_PAL, bit 6 = BEEP plays in the background (firmware
+0.5.0 and later).
 
 BLIT_PAL codes, written one after the other until the payload ends; they
 must produce exactly w·h pixels:
@@ -137,14 +138,20 @@ reference decoder.
   on. The bridge does not use it.
 * PING and TOUCH ignore a payload. BOOTLOADER does too, but refuses one of
   more than 64 bytes with status 3.
-* BEEP plays the tone and answers when it is over; until then the display
-  does nothing else. A tone lasts at most 2000 ms and has 100 to 5000 Hz.
-  Values beyond that are not an error, the nearest one that is allowed
-  sounds. Frequency 0 stands for 2700 Hz, duration 0 makes no sound. The
-  display plays whole periods, at least one, so a tone can be up to half a
-  period shorter or longer, and a very short one lasts one period. Firmware
-  up to 0.4.0 has no limits and plays every tone about three times too low
-  and three times too long (simulated).
+* BEEP starts a tone and answers at once (PING bit 6). It plays in the
+  background; pictures, touch and all other commands work meanwhile. Only one
+  tone plays at a time: the next BEEP replaces it, also in the middle, and
+  duration 0 only ends it. So a host that plays a tune has to wait until each
+  tone is over. BOOTLOADER ends a tone, too. A tone lasts at most 2000 ms and
+  has 100 to 5000 Hz. Values beyond that are not an error, the nearest one
+  that is allowed sounds. Frequency 0 stands for 2700 Hz. A tone can be up to
+  1 ms longer than asked. If it is shorter than its period, the display first
+  makes it one period long, rounded up to whole milliseconds: 1 ms at 440 Hz
+  (2.3 ms per period) lasts 3 to 4 ms.
+* BEEP without PING bit 6 (firmware up to 0.4.0): the answer comes when the
+  tone is over, and until then the display does nothing else. There are no
+  limits, and every tone is about three times too low and three times too long
+  (simulated).
 * TEXT knows upper case letters, digits and punctuation (5×7 font,
   scale 1 = 6×8 pixels per character); lower case is shown as upper case,
   everything else as a question mark; a 0 byte ends the text. The scale is at

@@ -13,7 +13,9 @@
 /* Global control */
 #define GCR_IPRSTC2     REG32(0x5000000C)
 #define IPRSTC2_USBD_RST (1u << 27)
+#define IPRSTC2_PWM03_RST (1u << 20)
 #define GCR_GPA_MFP     REG32(0x50000030)
+#define GPA_MFP_PWM0    (1u << 12)      /* PA12 */
 #define GCR_GPB_MFP     REG32(0x50000034)
 #define GCR_REGWRPROT   REG32(0x50000100)
 
@@ -30,6 +32,7 @@
 #define CLKSTATUS_XTL12M_STB    (1u << 0)
 #define CLKSTATUS_PLL_STB       (1u << 2)
 #define APBCLK_UART1_EN         (1u << 17)
+#define APBCLK_PWM01_EN         (1u << 20)
 #define APBCLK_USBD_EN          (1u << 27)
 #define APBCLK_ADC_EN           (1u << 28)
 #define USBD_IRQ                23
@@ -74,6 +77,18 @@
 #define ADCR_ADEN       (1u << 0)
 #define ADCR_ADST       (1u << 11)
 #define ADSR_ADF        (1u << 0)
+
+/* PWM channel 0, output PA12 */
+#define PWMA_PPR        REG32(0x40040000)
+#define PWMA_CSR        REG32(0x40040004)
+#define PWMA_PCR        REG32(0x40040008)
+#define PWMA_CNR0       REG32(0x4004000C)
+#define PWMA_CMR0       REG32(0x40040010)
+#define PWMA_POE        REG32(0x4004007C)
+#define CSR0_DIV1       4u
+#define PCR_CH0EN       (1u << 0)
+#define PCR_CH0MOD      (1u << 3)       /* auto-reload; a change clears CNR0, CMR0 */
+#define POE_POE0        (1u << 0)
 
 /* Flash memory controller (ISP) */
 #define CLK_AHBCLK      REG32(0x50000204)
