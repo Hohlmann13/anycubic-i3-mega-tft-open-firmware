@@ -64,7 +64,10 @@ with live.Display("firmware/build/mel007.bin", "firmware/build/boot_usb.bin", cb
 
 Time is simulated: it moves on only while the program waits, sends or receives,
 and `display` takes the place of the module `time`. What the program itself
-needs for its work costs no time.
+needs for its work costs no time. Waiting is cheap, a minute in the bootloader
+takes a fraction of a second: the simulator leaves out rounds of a loop that
+only waits, which changes nothing in the result (`every_round=1` turns that
+off).
 
 `display.power()` switches the display on and off, on request in the middle of
 what the program does next, `display.touch()` puts a finger on the screen,

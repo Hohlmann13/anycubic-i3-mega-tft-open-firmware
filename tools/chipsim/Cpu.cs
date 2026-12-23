@@ -251,11 +251,22 @@ class Cpu
     public bool CheckInterrupts;        // something changed that could let one in
     public readonly long[] Profile;     // cycles per halfword of the firmware, if wanted
 
+    /* A loop that waits for something, see RoundEnds() */
+    const int LongestRound = 2000;      // cycles
+    readonly bool everyRound;
+    public bool Changed;                // something is not as it was when this round began
+    uint loop = NoWord;                 // where the loop begins
+    bool roundKnown;                    // the state at the beginning of this round is known:
+    long roundStart;
+    uint roundStatus;
+    readonly uint[] roundRegisters = new uint[Decoder.RegisterCount];
+
     public Cpu(Chip chip)
     {
         this.chip = chip;
         flashWait = chip.Options.FlashWait;
         jumpWait = chip.Options.JumpWait;
+        everyRound = chip.Options.EveryRound || chip.Options.Profile;
         if (chip.Options.Profile)
             Profile = new long[Chip.FlashSize / 2];
     }
@@ -283,6 +294,39 @@ class Cpu
         pc = target & ~1u;
         fetched = NoWord;
         chip.Now += jumpWait;
+    }
+
+    /* After each jump back. A round that changes nothing and ends as it began
+     * would do the same again until the next event, so most of a long wait can
+     * be left out. The result is the same to the cycle. */
+    void RoundEnds()
+    {
+        if (everyRound)
+            return;
+        if (pc != loop && chip.Now - roundStart < LongestRound)
+            return;                     // a jump inside of the round
+        bool steady = pc == loop && !Changed;
+        loop = pc;
+        Changed = false;
+        if (!steady) {
+            roundKnown = false;
+            roundStart = chip.Now;
+            return;
+        }
+        uint status = Flags() | (uint)exception | (masked ? 1u << 6 : 0);
+        bool same = roundKnown && status == roundStatus;
+        for (int i = 0; i < r.Length; i++) {
+            same &= r[i] == roundRegisters[i];
+            roundRegisters[i] = r[i];
+        }
+        if (same) {
+            long skipped = chip.SkipRounds(chip.Now - roundStart);
+            if (blockedFrom >= roundStart)
+                blockedFrom += skipped;
+        }
+        roundKnown = true;
+        roundStatus = status;
+        roundStart = chip.Now;
     }
 
     /* The next instruction is an ISB. */
@@ -630,11 +674,15 @@ class Cpu
             if (Holds(i.D)) {
                 chip.Now += 2;
                 Jump(i.Imm);
+                if (i.Imm <= address)
+                    RoundEnds();
             }
             break;
         case Op.Branch:
             chip.Now += 2;
             Jump(i.Imm);
+            if (i.Imm <= address)
+                RoundEnds();
             break;
         case Op.Call:
             Fetch(address + 2);

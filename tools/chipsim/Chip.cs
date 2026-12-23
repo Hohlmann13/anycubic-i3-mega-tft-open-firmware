@@ -59,6 +59,7 @@ class Chip
     public const uint FlashSize = 0x8000, LdromSize = 0x1000;
     public const uint SramBase = 0x20000000, SramSize = 0x1000;
     const uint GpioBase = 0x50004000, GpioSize = 0x4000;
+    const uint UsbEvents = 0x40060004;
 
     public readonly Options Options;
     public readonly Cpu Cpu;
@@ -284,6 +285,7 @@ class Chip
     public void Run()
     {
         stopped = Error != null;
+        Cpu.Changed = true;
         while (!stopped)
             try {
                 RunUntilFault();
@@ -364,6 +366,7 @@ class Chip
 
     void RunTimers()
     {
+        Cpu.Changed = true;
         foreach (Timer timer in timers) {
             long due = timer.Due;
             if (due > Now)
@@ -386,6 +389,25 @@ class Chip
     void TimeIsUp(long due)
     {
         throw new ModelError("still running after " + Options.LimitMs + " ms of simulated time");
+    }
+
+    /* The CPU would do nothing but the same rounds of a loop until the next
+     * event. The last one stays, in which the event comes. */
+    public long SkipRounds(long cycles)
+    {
+        if (nextEvent == Timer.Off || nextEvent <= Now)
+            return 0;
+        long skipped = (nextEvent - 1 - Now) / cycles * cycles;
+        Now += skipped;
+        return skipped;
+    }
+
+    /* Until the next event these registers read the same each time: SysTick
+     * without its flag, the state of UART1, the events of the USB. */
+    static bool StaysTheSame(uint address, uint value)
+    {
+        return address == 0xE000E010 && (value & 1u << 16) == 0
+               || address == 0x40150018 || address == UsbEvents;
     }
 
     /* ---- memory map ---- */
@@ -416,15 +438,18 @@ class Chip
         Sys.OtherWrite(address);
         if (address - SramBase < SramSize) {
             Now += ramWait;
-            uint index = (address - SramBase) >> 2;
+            uint index = (address - SramBase) >> 2, before = sram[index];
             if (size == 4)
                 sram[index] = value;
             else {
                 int shift = (int)(address & 3) * 8;
                 uint mask = (size == 2 ? 0xFFFFu : 0xFFu) << shift;
-                sram[index] = (sram[index] & ~mask) | (value << shift & mask);
+                sram[index] = (before & ~mask) | (value << shift & mask);
             }
+            if (sram[index] != before)
+                Cpu.Changed = true;
         } else if (address - GpioBase < GpioSize && size == 4) {
+            Cpu.Changed = true;
             Now += gpioWait;                /* the pixels: no detour through Find() */
             Gpio.Write(address - GpioBase, value);
         } else
@@ -457,13 +482,19 @@ class Chip
     uint ReadUnit(uint address, int size)
     {
         Unit unit = Find(address, "read from ");
-        if (size == 1)
+        if (size == 1) {
+            Cpu.Changed = true;
             return unit.ReadByte(address - unit.Base);
+        }
         if (size == 2)
             throw unit.WrongSize(address - unit.Base);
         uint value = unit.Read(address - unit.Base);
-        if (address == Options.TickAfterRead)
+        if (!StaysTheSame(address, value))
+            Cpu.Changed = true;
+        if (address == Options.TickAfterRead) {
+            Cpu.Changed = true;
             Core.ForceTick();
+        }
         return value;
     }
 
@@ -471,6 +502,8 @@ class Chip
     {
         if (address < FlashSize)
             throw new HardFault("write to the flash at " + Hex(address));
+        if (address != UsbEvents || value != 0 || address == Options.TickAfterWrite)
+            Cpu.Changed = true;             // that one clears events: none here
         Unit unit = Find(address, "write to ");
         if (size == 1)
             unit.WriteByte(address - unit.Base, value & 0xFF);

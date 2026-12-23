@@ -53,6 +53,7 @@ class Options
     public int Nmi = 1;             // NMI_SEL works as in the manual; 2: only with its bit 8,
                                     // as in the header for the whole family; 0: not at all
     public bool HardFault = false;  // true: a HardFault starts its handler, not only the end
+    public bool EveryRound = false; // go through each round of a loop that only waits
     public int Seed = 1;            // content of the SRAM at power-on
 
     public bool Live = false;       // a program outside has the serial port, see Live.cs
@@ -98,6 +99,7 @@ class Options
         case "bad_word": BadWord = value; break;
         case "nmi": Nmi = (int)value; break;
         case "hard_fault": HardFault = value != 0; break;
+        case "every_round": EveryRound = value != 0; break;
         case "seed": Seed = (int)value; break;
         case "live": Live = value != 0; break;
         case "uart": Uart = value != 0; break;
