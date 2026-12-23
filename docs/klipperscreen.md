@@ -84,11 +84,13 @@ Run the script again after a `git pull` and after moving the folder, since
 the services run from there. It renews everything it has installed and
 keeps the settings. If it stops half-way (no network, for example), it
 says so and can simply run again; KlipperScreen moves to the display only
-in its last step.
+in its last step. It does not touch the link for [M300](#m300): after moving
+the folder, renew that one yourself.
 
 Uninstall: `./pi/install_mel007.sh --uninstall`. KlipperScreen then runs
-on its own X server again. The settings, the calibration, the packages and
-the group stay; the script prints how to remove them.
+on its own X server again. The settings, the calibration, the packages, the
+group and what you have added to Moonraker and Klipper stay; the script
+prints how to remove them. Do that before you delete the folder.
 
 Logs: `journalctl -u mel007-screen -f`, see also
 [Troubleshooting](#troubleshooting). If the display is missing, the
@@ -179,6 +181,89 @@ The display shows five yellow crosses one after another; tap each
 briefly. The bridge fits an affine transform (which also handles swapped
 and mirrored axes), saves it to `~/.config/mel007/calibration.json` and
 then lets you draw for 15 s to check.
+
+## Sounds
+
+The buzzer of the display plays the beeps of `M300` in the G-code and, if you
+like, a tune at the end of a print and a click on each touch. That needs
+
+* firmware 0.5.0 or later on the display, which plays in the background. With an
+  older one everything stays silent, and the log says `no sounds: they need
+  firmware 0.5.0 or later on the display`;
+* the service `mel007-screen`, and for all but the click Moonraker 0.9 or later
+  on the same computer.
+
+### M300
+
+In the folder of this repository:
+
+```
+ln -s "$PWD/pi/mel007_macros.cfg" ~/printer_data/config/
+```
+
+Then add the line `[include mel007_macros.cfg]` near the top of `printer.cfg` and
+restart Klipper. Do not put it at the end, below the `SAVE_CONFIG` block: Klipper
+would ignore the whole block, with the PID values, the Z offset and the bed mesh.
+
+| G-code | Sound |
+|---|---|
+| `M300 S440 P200` | 440 Hz for 200 ms (100 to 5000 Hz, up to 2000 ms) |
+| `M300` | 1000 Hz for 100 ms |
+| `M300 S0 P200` | a pause of 200 ms between two tones |
+
+The print does not wait for the tones. They play one after the other; up to 64
+can wait, more are dropped. Klipper reads ahead of the print head: put `M400`
+in front of `M300` if the moves before it have to be finished first.
+
+* **Your configuration has an `M300` macro already:** keep only one of the two.
+  Klipper merges them without a message, and the one that is read last wins. If
+  the name of yours is written `m300`, there is a configuration error instead.
+  To beep in both ways, leave this file out and copy the lines below `gcode:`
+  into your own macro.
+* **The service does not run:** there is no sound, but the print goes on.
+  Klipper writes `Remote Call Error` to `klippy.log`, or Moonraker writes
+  `Unknown method received` to `moonraker.log`.
+* **Do not change the file in Mainsail or Fluidd.** It belongs to this repository,
+  and Moonraker does not [update](#updates-through-moonraker) a repository with
+  changed files. For a macro of your own, copy it into `printer.cfg` and leave out
+  the `[include]` line.
+* **Klipper does not start if the file is missing.** So take the `[include]` line
+  out of `printer.cfg` before you delete this folder or go back to a version
+  without the file. After moving the folder, run this in the new one before
+  Klipper starts again:
+  `ln -sf "$PWD/pi/mel007_macros.cfg" ~/printer_data/config/`
+
+### Click and tunes
+
+These are options in `/etc/default/mel007`, for example
+`MEL007_ARGS="--beep-touch --beep-print"`. Afterwards:
+`sudo systemctl restart mel007-screen`.
+
+| Option | Meaning |
+|---|---|
+| `--beep-touch` | a click of 10 ms on each touch, but not while something else plays |
+| `--beep-print` | a rising tune when a print is finished, a falling one when it has failed: after an error in the file, or if Klipper shuts down, restarts or goes away during the print. None if you cancel it, unless there was an error message in the 30 s before. Klipper itself has to read the file, as with prints from Mainsail, Fluidd or KlipperScreen |
+| `--moonraker PATH` | the Unix socket of Moonraker, if it is not `~/printer_data/comms/moonraker.sock` |
+| `--moonraker=` | with nothing after the equals sign: no connection to Moonraker, so no `M300` and no tunes |
+
+The click comes about 30 ms after the touch, and up to 80 ms while a page
+builds up (simulated).
+
+Moonraker may restart at any time. The log says `no connection to Moonraker at
+...` once, and the sounds are back within about half a minute. If two bridges
+use the same Moonraker, only the first one gets sounds.
+
+### Testing the sounds
+
+First the display alone, then everything together:
+
+```
+sudo systemctl stop mel007-screen
+python3 tools/mel007_host.py /dev/mel007 beep 440 500      # Hz, ms
+sudo systemctl start mel007-screen
+```
+
+and `M300 S440 P500` in the console of Mainsail or Fluidd.
 
 ## Test pattern without X
 
@@ -330,6 +415,7 @@ below are for the folder of this repository.
 | `Permission denied` on `/dev/mel007` | The user is not in the group `dialout`, or was added after this login (`groups` shows what counts) | If the service logs it: `./pi/install_mel007.sh`. If only your own commands say it: reboot |
 | `Could not exclusively lock port` | Two programs want the port: your own command while the service runs, or the service during a calibration | Stop the service before your command, `sudo systemctl stop mel007-screen`, and start it afterwards |
 | Picture but no touch | The calibration is missing or wrong, and the taps land somewhere else | [Calibrate](#touch-calibration). If that says `no touch at point 1`, the touch panel reports nothing: check its cable |
+| No sound | The firmware is older than 0.5.0, or there is no connection to Moonraker; the log has a line about either. If Klipper says `Unknown command:"M300"`, it does not know the macro | [Sounds](#sounds), and there [Testing the sounds](#testing-the-sounds) |
 | Touch mirrored or swapped, also after rotating | The calibration does not fit this display. The rotation is not the cause: it turns picture and touch together | [Calibrate](#touch-calibration), and rotate only with `./pi/install_mel007.sh --rotate` |
 | KlipperScreen is on HDMI again | The drop-in is gone; `systemctl cat KlipperScreen` must show `mel007.conf`. An update of KlipperScreen keeps it, `systemctl revert` does not | `./pi/install_mel007.sh` |
 | Service restarts all the time (`activating (auto-restart)`) | It ends right away: a wrong option in `/etc/default/mel007`, a missing package, or the clone was moved | `journalctl -u mel007-screen -u mel007-xvfb -n 30` has the reason. Correct the file, or run `./pi/install_mel007.sh` again |
@@ -352,6 +438,11 @@ below are for the folder of this repository.
 * Clicks go to Xvfb through the XTEST extension (python3-xlib), or through
   `xdotool` without python3-xlib. `--pointer uinput` creates a real Linux
   touch device instead (for Xorg instead of Xvfb, untested).
+* Tones: a thread of its own is connected to Moonraker's Unix socket, where it
+  offers the remote method `mel007_beep` and follows the state of the print.
+  Only the thread that owns the port sends the tones, one at a time: while it
+  waits for the next change, or between the pieces of a large update. The
+  display answers at once and plays in the background.
 * If the display takes no data for 5 s, gives no answer for 3 s or is
   unplugged, or if Xvfb is gone, the bridge closes everything and tries
   again every 2 s. It logs each error once, and as soon as everything works
@@ -366,6 +457,8 @@ Offline tests against the simulated display
 XWD variants, encodings, area detection, touch filter, calibration and the
 update through the bootloader; `test_reconnect.py` covers what happens when
 the display hangs, restarts or is unplugged and when the X server goes away;
-`test_encoding.py` compares the bytes on the wire with those of simple
-encoders; `test_bench.py` covers the benchmark; `test_j1.py` sends pictures over
-J1 to the real firmware in the [chip simulator](../tools/chipsim/README.md).
+`test_moonraker.py` and `test_sounds.py` cover the sounds with a simulated
+Moonraker; `test_encoding.py` compares the bytes on the wire with those of
+simple encoders; `test_bench.py` covers the benchmark; `test_j1.py` sends
+pictures over J1 to the real firmware in the
+[chip simulator](../tools/chipsim/README.md).
