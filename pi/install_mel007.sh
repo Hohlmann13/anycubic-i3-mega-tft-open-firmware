@@ -74,6 +74,10 @@ Still there, because other programs may need it or you may come back:
                 (not if Klipper runs as $ME: it needs the printer's port)
   Moonraker:    if you added them, the section [update_manager mel007-screen]
                 in moonraker.conf and the line mel007-screen in moonraker.asvc
+  Klipper:      if you added it, the line [include mel007_macros.cfg] in
+                printer.cfg, then rm ~/printer_data/config/mel007_macros.cfg
+                (in this order, and before you delete this folder: Klipper
+                does not start if the file is missing)
 EOF
 }
 
