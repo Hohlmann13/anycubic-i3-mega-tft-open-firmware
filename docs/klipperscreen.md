@@ -445,8 +445,10 @@ below are for the folder of this repository.
   display answers at once and plays in the background.
 * If the display takes no data for 5 s, gives no answer for 3 s or is
   unplugged, or if Xvfb is gone, the bridge closes everything and tries
-  again every 2 s. It logs each error once, and as soon as everything works
-  it sends the whole picture.
+  again every 2 s. It does so, too, if a touch reading over J1 takes more than
+  0.3 s: then the display has probably started again after a short power dip. It
+  logs each error once, and as soon as everything works it sends the whole
+  picture.
 * A touch that is going on at that moment ends there, so that no button
   stays pressed. A finger that is still on the screen when the bridge is
   back counts only after it was lifted.
