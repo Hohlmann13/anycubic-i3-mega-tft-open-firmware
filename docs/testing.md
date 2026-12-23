@@ -23,15 +23,19 @@ python -m unittest tests.test_check -v          # one file
 
 numpy and pyserial are enough for most of them; what needs more is skipped.
 
-There are two models of the display:
+Two models take the place of the display:
 
 * [tools/mel007_sim.py](../tools/mel007_sim.py) knows the protocol and answers
   like the display. It is used to test the bridge and the tools.
-* The [chip simulator](../tools/chipsim/README.md) runs the real firmware image
-  and looks at every signal between the chip and the panel. Its tests are in
-  `tests/test_firmware.py` and need a firmware that you have
-  [built](jailbreak.md#5-build) from the same source. Without one they are
-  skipped, or fail if `MEL007_REQUIRE_FW=1` is set.
+* The [chip simulator](../tools/chipsim/README.md) runs the real images of the firmware
+  and of both bootloaders, and looks at every signal between the chip and the panel.
+  `tests/test_firmware.py` and `test_j1.py` send commands and pictures,
+  `test_update.py` lets the real host tool and the whole bridge work with it: updates,
+  power cuts, rescue mode, hangs. These tests need a C# compiler (Windows has one,
+  elsewhere the .NET SDK) and images that you have [built](jailbreak.md#5-build) from the
+  same source. Without them they are skipped, or fail if `MEL007_REQUIRE_FW=1` is set.
+  The updates from release 0.4.0 and back to it also need the `mel007.bin` of that release:
+  put its path into `MEL007_FW_OLD`.
 
 GitHub does the following on every push (`.github/workflows/ci.yml`), and again
 before a release: it builds the firmware and both bootloaders with warnings as
@@ -81,15 +85,18 @@ tilt your head until you can read that: left, right, top and bottom are meant th
 in the texts of the program and in your answers. Most groups are divided into standing
 parts, each drawn with another command: from left to right FILL (only plain colours),
 BLIT, BLIT_RLE, BLIT_PAL. So tell the program where you see something wrong. If the panel
-cannot take its pixels as fast as they come, a firmware with a slower bus helps. Give it
-with `--slow SLOW.bin`, and the program offers it when it is needed.
+cannot take its pixels as fast as they come, a
+[firmware with a slower bus](#a-firmware-with-a-slower-bus) helps. Give it with
+`--slow SLOW.bin`, and the program offers it when it is needed.
 
 **In `sound`** nobody hears whether a tone has the right pitch. Without a number from a
 tuner app the report says `THE PITCH WAS NOT CHECKED`, and then it was not tested.
 
 **In `watchdog`** the report shows how the display came back: `cause 01…` is the
 interrupt of the watchdog, `cause 00…` its reset. It has to be the reset for hang 5
-and the interrupt for the others, else the step fails.
+and the interrupt for the others, else the step fails. If only hang 5 fails, and with
+`the PINGs do not tell of it properly (False, False)`, the display has restarted as it
+should, and an [open question about the chip](protocol.md#watchdog) has its answer.
 
 ### Writing a firmware
 
@@ -130,11 +137,40 @@ steps with it and compares the speed, writes the test image for the step
 files are optional:
 
 * Without the test image there is no step `watchdog`.
-* SLOW (a slower bus) is offered if a picture is wrong. If it helps, it is the one that
-  stays: `link` and `speed` are repeated with it, and the other steps go on with it.
+* SLOW ([a slower bus](#a-firmware-with-a-slower-bus)) is offered if a picture is wrong.
+  If it helps, it is the one that stays: `link` and `speed` are repeated with it, and the
+  other steps go on with it.
 * OLD is offered at the end if something has failed that neither SLOW nor a calibration
   of the touch solves. A display that came back after every hang, only not in the way that
   `watchdog` expects, is no reason for OLD either: firmware before 0.5.0 has no watchdog.
+
+### A firmware with a slower bus
+
+No release has a `SLOW.bin`. Build it from the source of NEW, with two changes:
+
+* in `firmware/panel.h`, seven `nop` instead of one in `WR_HOLD()`:
+  `__asm__ volatile ("nop\n nop\n nop\n nop\n nop\n nop\n nop")`. That makes WR low longer;
+* one more line `WR_HOLD();` right behind `GPIO_DOUT(PORTB) = b;` in `panel_pixel()`
+  (`panel.h`), `bus_write()` and `wr_pulse()` (`panel.c`). That makes WR high longer.
+
+WR is then low and high for at least 188 ns each, instead of 62 and 42 ns (calculated, see
+[hardware.md](hardware.md#bus)), and a page on a Pi 3 takes 120 instead of 78 ms
+(simulated). It needs a version of its own, or the check cannot tell it from NEW:
+
+```
+make -C firmware VERSION="MEL007-FW 0.5.0-slow"
+```
+
+or on Windows
+
+```powershell
+powershell -ExecutionPolicy Bypass -File firmware\build.ps1 -Version "MEL007-FW 0.5.0-slow"
+```
+
+Copy `firmware/build/mel007.bin` to another folder as `SLOW.bin`. Then take the changes back
+and build again without a version: `mel007.bin` and the test image in `firmware/build/` are
+slow ones now. Use `SLOW.bin` over USB only: over J1 it can be too slow for large plain
+areas (simulated).
 
 ## Endurance test
 
@@ -205,9 +241,10 @@ rescue mode. At the end write `mel007.bin` again.
 All of it was done on **one** display, so far. The date is the one of the release
 whose documents first say so; the test itself was a little earlier. "NUC120" is the
 real display, connected to a PC. Only the version in the table was tested, later
-changes are in the second table. "Simulated" is about the code of today, and
-"host side only" means: the tool was tested against `mel007_sim.py`, but no simulator
-runs the real bootloader.
+changes are in the second table. "Simulated" is about the code of today. For the
+updates and the rescue mode that means: the real host tool against the real images of the
+firmware and the bootloader in the chip simulator. Its flash is ideal, except for power
+cuts and one bad word.
 
 | Function | Simulated | On the real NUC120 | On a Raspberry Pi |
 |---|---|---|---|
@@ -219,9 +256,9 @@ runs the real bootloader.
 | Cold start from USB power alone | – | 0.3.2, 2026-12-09 | – |
 | USB on J5 | yes | 0.3, 2026-12-09: 173 KB/s on Windows | Pi 3, 0.3.3, 2026-12-16: 109 KB/s |
 | UART on J1 | yes | 0.3, 2026-12-09, through a USB-serial adapter: 60 KB/s | **untested** on GPIO 14/15 |
-| Update over USB, also after an interrupted one | host side only | 0.3, 2026-12-09: 2.0 s | Pi 3, 0.3.3, 2026-12-16, without an interruption |
-| Update over J1 | host side only | 0.3.2, 2026-12-09 | – |
-| Rescue mode (finger on the screen at power-on) | host side only | 0.3.2, 2026-12-09 | – |
+| Update over USB, also after an interrupted one | yes | 0.3, 2026-12-09: 2.0 s | Pi 3, 0.3.3, 2026-12-16, without an interruption |
+| Update over J1 | yes | 0.3.2, 2026-12-09 | – |
+| Rescue mode (finger on the screen at power-on) | yes | 0.3.2, 2026-12-09 | – |
 | 400 random commands, port opened 20 times | yes | 0.3, 2026-12-09, over USB | – |
 | Frames with a wrong CRC, frames that break off | yes | **no record**, `link` checks both | – |
 | Bridge for KlipperScreen | yes | 0.3.2, 2026-12-09, from a PC | Pi 3, 0.3.3, 2026-12-16: 0.18 s for a page |
@@ -238,10 +275,10 @@ New since 0.4.1. **None of it was tested on hardware yet**, at most simulated:
 | Tones in the background, at most 2 s | yes, on the pin | pending | pending | `sound` |
 | Refused frames: text outside, too many pixels | yes | pending | pending | `link` |
 | Watchdog | yes | pending | pending | `watchdog` |
-| Update that writes the vectors last | host side only | pending | pending | `--flash` |
+| Update that writes the vectors last | yes, also from 0.4.0, back to it, and with power cuts | pending | pending | `--flash` |
 | Faster encoder and second thread of the bridge | yes | – | pending | `speed` |
 | Smaller pieces of a picture over J1, whole picture after a short power dip | yes | pending | pending | by hand |
-| Rescue over J1 (`rescue`): waits for silence before it writes | host side only | pending | – | by hand, needs J1 and CONFIG0.CBS = 0 |
+| Rescue over J1 (`rescue`): waits for silence before it writes | yes | pending | – | by hand, needs J1 and CONFIG0.CBS = 0 |
 | Bridge: unplugged, hanging or restarted display, Xvfb that restarts | yes | – | pending | by hand, [the hang](#a-hang-under-the-running-bridge) |
 | Lock of the port against a second program | yes | – | pending | by hand: `ping` while the service runs is refused |
 | Calibration: ignores short taps, drawing up to the edge, English texts | yes | – | pending | by hand |
