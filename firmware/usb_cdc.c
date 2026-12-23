@@ -106,6 +106,7 @@ static uint8_t tx_buf[PKT], tx_len, tx_full;
  * every NAK, which held the link to one packet (64 bytes) per ms. */
 #define RX_ALT          HW_COUNT
 static uint8_t rx_seg = HW_BULK_OUT;    /* buffer the endpoint receives into */
+static uint8_t rx_void;                 /* data_reset() was called */
 
 static void rx_use(uint8_t seg)
 {
@@ -152,6 +153,7 @@ static void data_reset(void)
     rx_last_pid = 0;
 #ifndef USB_POLLED
     rx_use(HW_BULK_OUT);
+    rx_void = 1;
 #endif
     if (config)
         USB_MXPLD(HW_BULK_OUT) = PKT;   /* ready to receive */
@@ -286,8 +288,7 @@ void usb_rx_kick(void)
         rx_use(rx_seg == HW_BULK_OUT ? RX_ALT : HW_BULK_OUT);
         USB_MXPLD(HW_BULK_OUT) = PKT;
     }
-    for (unsigned i = 0; i < n; i++)
-        usb_rx_put(b[i]);
+    usb_rx_write(b, n);
     if (!early)
         USB_MXPLD(HW_BULK_OUT) = PKT;
 #endif
@@ -339,6 +340,15 @@ void usb_poll(void)
     }
     if (sts & INT_EP(HW_BULK_IN))
         tx_busy = 0;
+#ifndef USB_POLLED
+    /* A packet that arrived just before the bus reset or the new
+     * configuration handled above is void. Its data PID must not be
+     * remembered either: the first new packet would look like a repeat. */
+    if (rx_void) {
+        rx_void = 0;
+        sts &= ~INT_EP(HW_BULK_OUT);
+    }
+#endif
     if (sts & INT_EP(HW_BULK_OUT)) {
         /* A packet with the same data PID as the last one is a repeat
          * (the host missed our ACK): take it again, keep the old data. */

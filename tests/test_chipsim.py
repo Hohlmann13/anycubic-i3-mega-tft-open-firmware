@@ -139,6 +139,34 @@ class StrictnessTest(unittest.TestCase):
         push_and_pop = run([0xB5FF, 0xBCFF] + STOP)         # r0-r7 and lr
         self.assertEqual(push_and_pop.stack_low, SRAM_END - 36)
 
+    def test_time_without_interrupts(self):
+        self.assertEqual(run(STOP).blocked, 0)
+        nops = [0xBF00] * 10
+        code = [0xB672] + nops + [0xB662] + nops + [0xB672, 0xB662]     # cpsid, cpsie
+        self.assertEqual(run(code + STOP).blocked, 11)
+
+    def test_times_on_the_panel_bus(self):
+        ports = [0x50004008, 0x50004048, 0x50004088]                    # what they drive
+        code = sum((write(port - 8, 0x55555555) for port in ports), [])     # all are outputs
+        for register, value in enumerate([0, 0xFFFF, 0x7FFF, 0x40, *ports]):
+            code += [0x4800 | register << 8, 0xE001] + halves(value)    # ldr; b over the word
+        low, high, wr_low, rs_high, data, wr, select = range(7)
+
+        def store(port, value, cycles):     # and so long until the next one
+            return [0x6000 | port << 3 | value] + [0xBF00] * (cycles - 2)
+
+        code += store(select, low, 3) + store(data, low, 5)
+        code += store(wr, wr_low, 4) + store(wr, high, 6)               # a command
+        code += store(select, rs_high, 5) + store(data, high, 9)
+        code += store(wr, wr_low, 3) + store(wr, high, 7) + store(select, high, 2)  # and its data
+        result = run(code + STOP)
+        self.assertRegex(result.error, "0xde00")
+        self.assertEqual(result.violations, [])
+        times = result.start_commands
+        self.assertEqual((times.low, times.high, times.period), (3, 20, 23))
+        self.assertEqual((times.setup, times.hold), (9, 11))
+        self.assertEqual((times.select_setup, times.select_hold), (8, 6))
+
 
 class UnitTest(unittest.TestCase):
     """What the firmware does not need today and the next one may rely on."""
@@ -366,6 +394,16 @@ class ArithmeticTest(unittest.TestCase):
         for timing, cycles in ("no waits", 5000), ("calibrated", 7000), ("pessimistic", 8000):
             with self.subTest(timing=timing):
                 self.assertAlmostEqual(run(loop, timing=timing).ms * 22118.4, cycles, delta=15)
+
+    def test_fill_as_measured(self):
+        """The loop of FILL in firmware 0.3 to 0.4.0, which took 41 to 42 ms
+        for the whole screen on the display (without the way there and back)."""
+        code = [0x4A01, 0xBF00, 0xBF00, 0xE001] + halves(0x50004088)    # r2 = port C
+        code += [0x247D, 0x00E4, 0x2300, 0x2500]                        # 1000 pixels
+        code += [0x3C01, 0x6013, 0x6015, 0x2C00, 0xD1FA]    # subs, str, str, cmp, bne
+        cycles = run(code + STOP, timing="calibrated").ms * 22118.4 / 1000
+        self.assertGreater(480 * 320 * cycles / 48000, 41)
+        self.assertLess(480 * 320 * cycles / 48000, 42)
 
 
 class FramesTest(unittest.TestCase):

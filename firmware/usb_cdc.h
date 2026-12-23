@@ -3,7 +3,8 @@
  *
  * Written from the NUC100 TRM V2.02 (chapter 5.4); the overall structure
  * follows the usual layout of Nuvoton's USBD sample drivers. Tested on
- * hardware: about 173 KB/s, Windows and Linux bind it without a driver.
+ * hardware: Windows and Linux bind it without a driver, firmware 0.3 took
+ * about 173 KB/s.
  *
  * Interrupt use: call usb_poll() from USBD_IRQHandler. Polled use (the
  * bootloader): define USB_POLLED and call usb_poll() in the main loop.
@@ -28,7 +29,12 @@ extern volatile uint8_t usb_rx_pending;
 
 /* supplied by the user of the driver */
 unsigned usb_rx_space(void);    /* free bytes in the receive ring */
+#ifdef USB_POLLED
 void usb_rx_put(uint8_t b);     /* store one received byte */
+#else
+/* store a received packet, which fits; b points into the USB SRAM */
+void usb_rx_write(const volatile uint8_t *b, unsigned n);
+#endif
 uint32_t millis(void);
 void delay_ms(uint32_t ms);
 

@@ -12,9 +12,11 @@ namespace ChipSim
 class BusTimes
 {
     /* WR low; WR high before it; one WR rise to the next; data lines unchanged
-     * before the rise; data lines unchanged after the rise */
+     * before the rise and after it; RS and CS unchanged before WR falls and
+     * after it rises */
     public readonly long[] Values = {
         long.MaxValue, long.MaxValue, long.MaxValue, long.MaxValue, long.MaxValue,
+        long.MaxValue, long.MaxValue,
     };
 
     public void Note(int which, long cycles)
@@ -39,12 +41,13 @@ class Panel
     public const int Width = 480, Height = 320;
     const uint Wr = 1u << 15, Rs = 1u << 6, Cs = 1u << 7;
     static readonly uint[] DataPins = { 0xEFF0, 0x100F, 0 }, AllPins = { 0xEFF0, 0x900F, 0x00C0 };
-    const int Low = 0, High = 1, Period = 2, Setup = 3, Hold = 4;
+    const int Low = 0, High = 1, Period = 2, Setup = 3, Hold = 4, SelectSetup = 5, SelectHold = 6;
 
     readonly Chip chip;
     readonly uint[] pins;                   // output latches of the ports, by GpioUnit
     bool pinsReady;                         // all panel pins are push-pull outputs
-    long fell, rose, dataChanged;           // times of the last edges
+    long fell, rose, dataChanged, selectChanged;        // times of the last edges
+    BusTimes latest = new BusTimes();       // where the last WR pulse belongs
     uint command = 0xFFFF;
     readonly uint[] parameters = new uint[4];
     int parameterCount;
@@ -89,7 +92,11 @@ class Panel
 
     BusTimes Times
     {
-        get { return command == 0x2C ? Timing.Pixels : Timing.Commands; }
+        get
+        {
+            bool isPixel = command == 0x2C && (pins[2] & Rs) != 0;
+            return isPixel ? Timing.Pixels : Timing.Commands;
+        }
     }
 
     void Violation(string text)
@@ -119,17 +126,23 @@ class Panel
     {
         uint changed = before ^ after;
         bool data = (changed & DataPins[port]) != 0;
+        bool select = port == 2 && (changed & (Rs | Cs)) != 0;
         bool wasLow = ((port == 1 ? before : pins[1]) & Wr) == 0;
         long now = chip.Now;
 
         if (data) {
             if (!wasLow)
-                Times.Note(Hold, now - rose);
+                latest.Note(Hold, now - rose);
             dataChanged = now;
+        }
+        if (select) {
+            if (!wasLow)
+                latest.Note(SelectHold, now - rose);
+            selectChanged = now;
         }
         /* Data may change together with the falling edge, but then not until
          * WR is up again; CS and RS never while it is low. */
-        if (wasLow && (data || port == 2 && (changed & (Rs | Cs)) != 0))
+        if (wasLow && (data || select))
             Violation((data ? "data lines" : "CS or RS") + " changed while WR is low");
         if (port == 1 && (changed & Wr) != 0) {
             if (wasLow)
@@ -145,17 +158,17 @@ class Panel
             throw new ModelError("WR pulse before all panel pins are push-pull outputs");
         if ((pins[2] & Cs) != 0)
             Violation("WR pulse without CS");
-        bool isCommand = (pins[2] & Rs) == 0;
-        BusTimes times = isCommand ? Timing.Commands : Times;
-        times.Note(Low, now - fell);
-        times.Note(High, fell - rose);
-        times.Note(Period, now - rose);
-        times.Note(Setup, now - dataChanged);
+        latest = Times;
+        latest.Note(Low, now - fell);
+        latest.Note(High, fell - rose);
+        latest.Note(Period, now - rose);
+        latest.Note(Setup, now - dataChanged);
+        latest.Note(SelectSetup, fell - selectChanged);
         rose = now;
         LastActivity = now;
 
         uint value = pins[0] & DataPins[0] | pins[1] & DataPins[1];
-        if (isCommand)
+        if ((pins[2] & Rs) == 0)
             Command(value & 0xFF);
         else if (command == 0x2C)
             Pixel((ushort)value);

@@ -245,6 +245,8 @@ class Cpu
 
     public uint Address;                // of the current instruction
     public uint StackLow;               // lowest stack pointer so far
+    public long LongestBlocked;         // most cycles in a row in which an interrupt had to wait
+    long blockedFrom;
     public bool CheckInterrupts;        // something changed that could let one in
     public readonly long[] Profile;     // cycles per halfword of flash, if wanted
 
@@ -311,6 +313,19 @@ class Cpu
 
     /* ---- exceptions ---- */
 
+    /* Notes how long interrupts have to wait: for a handler to end or for the
+     * main program to allow them again. */
+    void SetBlocking(bool newMasked, int newException)
+    {
+        bool before = masked || exception != 0, after = newMasked || newException != 0;
+        masked = newMasked;
+        exception = newException;
+        if (after && !before)
+            blockedFrom = chip.Now;
+        else if (before && !after)
+            LongestBlocked = Math.Max(LongestBlocked, chip.Now - blockedFrom);
+    }
+
     void TakeInterrupt()
     {
         int next = masked ? 0 : chip.Core.Next(exception);
@@ -326,7 +341,7 @@ class Cpu
         for (uint i = 0; i < frame.Length; i++)
             chip.Write(r[Sp] + 4 * i, frame[i], 4);
         r[Lr] = exception == 0 ? ReturnToMain : ReturnToHandler;
-        exception = next;
+        SetBlocking(masked, next);
         chip.Now += 16;
         BranchExchange(chip.Vector(next));
     }
@@ -346,8 +361,8 @@ class Cpu
         r[Sp] += 32 + (status >> 7 & 4);
         SetFlags(status);
         chip.Core.Finished(exception);
-        exception = (int)(status & 0x3F);
         chip.Now += 10;
+        SetBlocking(masked, (int)(status & 0x3F));
         CheckInterrupts = true;
         Jump(frame[6]);
     }
@@ -600,11 +615,11 @@ class Cpu
         case Op.Nop:
             break;
         case Op.EnableInterrupts:
-            masked = false;
+            SetBlocking(false, exception);
             CheckInterrupts = true;
             break;
         case Op.DisableInterrupts:
-            masked = true;
+            SetBlocking(true, exception);
             break;
         case Op.Barrier:
             Fetch(address + 2);
@@ -650,7 +665,7 @@ class Cpu
         case 0: SetFlags(value); break;
         case 8: SetStack(value & ~3u); break;
         case 16:
-            masked = (value & 1) != 0;
+            SetBlocking((value & 1) != 0, exception);
             CheckInterrupts = true;
             break;
         default: throw new ModelError("MSR to special register " + number + " is not modelled");
