@@ -423,6 +423,13 @@ class CommandTest(FirmwareTest):
             # tells the bootloader to stay (BOOT_MAGIC_STAY in nuc120.h)
             self.assertEqual(result.sram[0xFF8:0xFFC], struct.pack("<I", 0x4D454C42))
 
+    def test_restart_with_interrupts(self):
+        """An interrupt between the three writes to REGWRPROT voids them. The
+        start of the bootloader must not depend on when SysTick comes."""
+        result = self.simulate([frame(mh.CMD_BOOTLOADER), chipsim.Request(timeout_ms=5)],
+                               tick_after_write=0x50000100)
+        self.assertEqual(result.reset_to, "LDROM")
+
     def test_usb_descriptors(self):
         control = {request: bytes.fromhex(reply) for request, reply
                    in self.simulate([PING]).control.items() if reply != "STALL"}

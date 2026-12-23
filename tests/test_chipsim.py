@@ -226,8 +226,8 @@ class UnitTest(unittest.TestCase):
             finished | channel_1 | valid | overrun])
 
     def test_extra_ticks(self):
-        """SysTick comes between reading a register and writing it, unless the
-        program has turned the interrupts off."""
+        """SysTick comes between reading a register and writing it, or right
+        after that, unless the program has turned the interrupts off."""
         # ldr r0, [r4]; stmia r6!, {r7}; str r0, [r4]
         change = [0x6820, 0xC680, 0x6020]
         code = write(0xE000E014, 0xFFFFFF) + write(0xE000E010, 7)       # a tick far away
@@ -235,8 +235,10 @@ class UnitTest(unittest.TestCase):
         code += change + [0xC680]                                       # stmia r6!, {r7}
         code += [0xB672] + change + [0xC680, 0xB662, 0xBF00, 0xC680] + STOP     # cpsid; cpsie; nop
         handler = [0x3701, 0x4770]                                      # calls += 1; bx lr
-        for address, calls in (0, [0, 0, 0, 0, 0]), (GPA_MFP, [1, 1, 1, 1, 2]):
-            result = run(code + handler, vectors={15: len(code)}, tick_after_read=address)
+        for options, calls in (({}, [0, 0, 0, 0, 0]),
+                               ({"tick_after_read": GPA_MFP}, [1, 1, 1, 1, 2]),
+                               ({"tick_after_write": GPA_MFP}, [0, 1, 1, 1, 2])):
+            result = run(code + handler, vectors={15: len(code)}, **options)
             self.assertEqual(logged(result, 5), calls)
 
     def test_reset_values(self):

@@ -71,7 +71,9 @@ period, or started before it knows its period), the run ends with an error.
 The option `tick_after_read` is for changes of a register that the SysTick
 interrupt changes as well: it is the address of the register, and an additional
 interrupt comes right after each time it was read, before the program can write
-it back.
+it back. `tick_after_write` does the same after each write to a register (not of
+the GPIO ports), for example between the three writes that unlock the protected
+registers.
 
 For the panel bus the result has the shortest times in CPU cycles (48 MHz, so
 20.8 ns each), for commands and pixels separately and for each request: WR

@@ -314,6 +314,8 @@ class Chip
             throw unit.WrongSize(address - unit.Base);
         else
             unit.Write(address - unit.Base, value);
+        if (address == Options.TickAfterWrite)
+            Core.ForceTick();
     }
 
     Unit Find(uint address, string action)

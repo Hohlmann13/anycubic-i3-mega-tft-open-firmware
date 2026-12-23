@@ -732,6 +732,9 @@ static void handle_frame(void)
         while (!(UA1_FSR & FSR_TE_FLAG))
             ;
         BOOT_MAGIC_ADDR = BOOT_MAGIC_STAY;
+        /* An interrupt between the three writes that unlock FMC_ISPCON would
+         * void them: the chip would come back with this firmware. */
+        __asm__ volatile ("cpsid i" ::: "memory");
         reboot_to(1);
         break;
     default:
