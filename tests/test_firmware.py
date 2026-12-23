@@ -577,8 +577,9 @@ class ToneTest(FirmwareTest):
     def play(self, tones, model="pc", timing="calibrated", meanwhile=b"", **options):
         """Sends a BEEP for each (ms, Hz) and waits until it is over."""
         requests = []
-        for ms, hz in tones:
-            requests += [beep(ms, hz), chipsim.Request(meanwhile, timeout_ms=min(ms, 2000) + 20)]
+        for length, hz in tones:
+            requests += [beep(length, hz),
+                         chipsim.Request(meanwhile, timeout_ms=min(length, 2000) + 20)]
         result = self.simulate(requests, model, timing, **options)
         for got in result.answers[::2]:
             self.assertEqual(got.raw, answer(mh.CMD_BEEP))
@@ -634,9 +635,9 @@ class ToneTest(FirmwareTest):
         heard = self.simulate(requests).tones[1:]
         expected = [(min(ms, wait), hz) for (ms, hz), wait in tones if ms]
         self.assertEqual(len(heard), len(expected))
-        for tone, (ms, hz) in zip(heard, expected):
+        for tone, (length, hz) in zip(heard, expected):
             self.assertAlmostEqual(tone.hz / hz, 1, delta=0.02)
-            self.assertAlmostEqual(tone.ms, ms, delta=1.1 + 500 / hz)
+            self.assertAlmostEqual(tone.ms, length, delta=1.1 + 500 / hz)
 
     def test_beep_around_the_end_of_a_tone(self):
         """The end of the old tone does not touch the new one."""
