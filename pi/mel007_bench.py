@@ -84,9 +84,9 @@ def bench(dev, quick=False):
 
     def update(picture):
         source.picture = picture
-        before = bridge.bytes_sent
+        before = bridge.stats.bytes
         bridge.update()
-        return bridge.bytes_sent - before
+        return bridge.stats.bytes - before
 
     pages = [testpics.page(n) for n in range(4)]
     labels = [testpics.label_change(pages[0], n) for n in range(4)]

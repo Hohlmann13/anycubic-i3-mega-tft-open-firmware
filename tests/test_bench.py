@@ -29,8 +29,6 @@ import test_reconnect as reconnect  # noqa: E402
 class BenchTest(reconnect.LineTest):
     def setUp(self):
         super().setUp()
-        # a program that computes for a tenth of the time
-        self.clock.process_time = lambda: self.clock.now / 10
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = folder.name

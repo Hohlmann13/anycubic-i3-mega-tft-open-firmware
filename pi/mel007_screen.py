@@ -568,6 +568,63 @@ def make_pointer(kind, display):
 
 # ---- the bridge ----
 
+class Stats:
+    """What the bridge did in this interval. At its end that goes into the log
+    as one line, or is forgotten if nothing happened. An object lives longer
+    than a connection to the display. docs/klipperscreen.md describes the
+    line; programs read it, so its names stay as they are."""
+
+    def __init__(self, minutes=0):
+        self.interval = 60 * minutes    # 0: no lines
+        self.connections = 0            # since the start
+        self.connected = False
+        self.reset()
+
+    def reset(self):
+        self.updates = self.bytes = self.polls = 0
+        self.update_time = self.update_max = self.poll_time = 0.0       # seconds
+        self.taps = self.errors = self.reconnects = 0
+        self.start, self.cpu_start = time.monotonic(), time.process_time()
+
+    def add_update(self, size, seconds):
+        self.updates += 1
+        self.bytes += size
+        self.update_time += seconds
+        self.update_max = max(self.update_max, seconds)
+
+    def begin(self):
+        """The display shows a picture."""
+        self.reconnects += self.connections > 0
+        self.connections += 1
+        self.connected = True
+
+    def end(self):
+        """The connection has ended, or there was none this time."""
+        if self.connected:
+            self.report()
+        self.connected = False
+
+    def tick(self, now):
+        if now - self.start >= self.interval > 0:
+            self.report()
+
+    def report(self):
+        """Being asked for touches all the time does not count as an event."""
+        if self.interval > 0 and (self.updates or self.taps or self.errors or self.reconnects):
+            log(self.line())
+        self.reset()
+
+    def line(self):
+        seconds = max(time.monotonic() - self.start, 1e-3)
+        return ("stats minutes=%.2f updates=%d kb=%.1f update_ms=%.1f update_max_ms=%.1f "
+                "polls=%d poll_ms=%.2f taps=%d errors=%d reconnects=%d cpu=%.1f rss_mb=%.1f" % (
+                    seconds / 60, self.updates, self.bytes / 1000,
+                    1000 * self.update_time / max(self.updates, 1), 1000 * self.update_max,
+                    self.polls, 1000 * self.poll_time / max(self.polls, 1),
+                    self.taps, self.errors, self.reconnects,
+                    100 * (time.process_time() - self.cpu_start) / seconds, memory_mb()))
+
+
 class Stopped(Exception):
     """should_stop() said so in the middle of a picture."""
 
@@ -575,7 +632,7 @@ class Stopped(Exception):
 class Bridge:
     def __init__(self, dev, source, touch_filter=None, pointer=None,
                  max_fps=20.0, band=16, touch_interval=0.02, rotate=0,
-                 should_stop=lambda: False, ahead=True):
+                 should_stop=lambda: False, ahead=True, stats=None, debug=False):
         self.dev, self.source = dev, source
         self.rotate = rotate
         self.should_stop = should_stop
@@ -590,19 +647,24 @@ class Bridge:
         self.shown = None
         self.held = None                # where the mouse button is down
         self.last_touch = 0.0
-        self.bytes_sent = 0
-        self.updates = 0
+        self.stats = stats or Stats()
+        self.debug = debug              # log every touch and every update
 
     def update(self):
         """Sends what changed since the last call; returns the rectangles."""
+        start = time.monotonic()
         cur = fit(rotate_frame(self.source.frame(), self.rotate))
         rects = dirty_rects(self.shown, cur, self.band)
         if rects:
             self.shown = None           # unknown until all of it has arrived
-            self.bytes_sent += send_rects(self.dev, cur, rects, self.between_pieces,
-                                          self.worker)
+            sent = send_rects(self.dev, cur, rects, self.between_pieces, self.worker)
             self.shown = cur
-            self.updates += 1
+            seconds = time.monotonic() - start
+            self.stats.add_update(sent, seconds)
+            if self.debug:
+                log("update %s: %d bytes in %.0f ms" % (
+                    " ".join("%dx%d+%d+%d" % (w, h, x, y) for x, y, w, h in rects),
+                    sent, 1000 * seconds))
         return rects
 
     def between_pieces(self):
@@ -620,9 +682,14 @@ class Bridge:
             return
         self.last_touch = now
         pressed, a, b = self.dev.touch()
+        self.stats.polls += 1
+        self.stats.poll_time += time.monotonic() - now
         for kind, x, y in self.touch_filter.feed(pressed, a, b):
+            self.stats.taps += kind == "down"
+            pos = rotate_point(self.rotate, x, y)
+            if self.debug:
+                log("touch %s %d,%d" % ((kind,) + pos))
             if self.pointer is not None:
-                pos = rotate_point(self.rotate, x, y)
                 self.held = pos         # also if the event fails half-way
                 self.pointer.event(kind, *pos)
                 if kind == "up":
@@ -649,6 +716,7 @@ class Bridge:
     def loop(self, ended=lambda: False):
         while not (self.should_stop() or ended()):
             t = time.monotonic()
+            self.stats.tick(t)
             self.update()
             self.poll_touch(force=True)
             while time.monotonic() - t < self.period:
@@ -695,7 +763,7 @@ def memory_mb():
     return pages * os.sysconf("SC_PAGE_SIZE") / 2 ** 20
 
 
-def show_screen(args, cal, connected, should_stop):
+def show_screen(args, cal, connected, should_stop, stats=None):
     """Opens the display, the Xvfb file and the pointer and shows the X
     screen until something fails, Xvfb has a new file or should_stop() says
     so. Calls connected() when the display shows the first whole picture."""
@@ -709,7 +777,7 @@ def show_screen(args, cal, connected, should_stop):
         # starts over must not click a second time
         bridge = Bridge(dev, fb, TouchFilter(cal, wait_release=True), pointer,
                         max_fps=args.fps, rotate=args.rotate, should_stop=should_stop,
-                        ahead=not args.one_thread)
+                        ahead=not args.one_thread, stats=stats, debug=args.debug)
         bridge.update()
         connected()
         log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
@@ -740,16 +808,25 @@ def cmd_run(args, should_stop=lambda: False):
     if not calibrated:
         log("no calibration in %s, using a guess (run 'calibrate')" % args.calibration)
     known = set()               # errors since the last time it worked
+    stats = Stats(args.stats)
+
+    def connected():
+        known.clear()
+        stats.begin()
+
     while not should_stop():
         try:
-            show_screen(args, cal, known.clear, should_stop)
+            show_screen(args, cal, connected, should_stop, stats)
+            stats.end()
         except Stopped:
-            return
+            stats.end()
         except PORT_ERRORS + (ValueError, RuntimeError) as e:
             msg = "%s: %s" % (type(e).__name__, e)
             if msg not in known:            # do not fill the journal
                 log(msg + "; retrying every 2 s")
                 known.add(msg)
+                stats.errors += 1
+            stats.end()
             # the port is closed by now: a display that was unplugged can
             # come back under its old name
             for _ in range(20):
@@ -911,6 +988,11 @@ def make_parser():
                         "and 270 need a portrait X screen (320x480)")
     p.add_argument("--one-thread", action="store_true",
                    help="do not encode the next part of a picture while one is sent")
+    p.add_argument("--stats", type=float, default=60.0, metavar="MINUTES",
+                   help="time between two lines with statistics in the log; there is none "
+                        "if nothing happened (default 60, 0 = never)")
+    p.add_argument("--debug", action="store_true",
+                   help="log every touch and the areas of every update")
     bench = p.add_argument_group("only for bench")
     bench.add_argument("--quick", action="store_true",
                        help="fewer repetitions: about 15 s instead of up to a minute")

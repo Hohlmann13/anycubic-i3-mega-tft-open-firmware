@@ -185,6 +185,58 @@ Sends a test pattern and measures the transfer (on Windows only the middle
 line, with `--port COMx`). Only one program at a time can use the port:
 while the service runs, others get "Could not exclusively lock port".
 
+## How fast is it?
+
+```
+sudo systemctl stop mel007-screen
+python3 pi/mel007_screen.py bench --port /dev/mel007 --json before.json
+# ... update the firmware or the bridge ...
+python3 pi/mel007_screen.py bench --port /dev/mel007 --compare before.json
+sudo systemctl start mel007-screen
+```
+
+The benchmark takes up to a minute, with `--quick` about 15 s, and works with
+every firmware since 0.3. It prints mean and maximum time, KB/s and the
+time the Pi computes (100 % is one core) for
+
+* PING and TOUCH: the shortest round trips;
+* a page as BLIT_PAL and as BLIT_RLE, encoded beforehand: only the link and
+  the display;
+* the same pages through the whole bridge, which also compares, encodes and
+  asks for touches, with and without its second thread;
+* a changed label, a pressed button, and a screen on which nothing changes;
+* noise as plain BLIT: the raw speed of the link.
+
+`--compare` puts the results next to those of an earlier `--json` file. That
+file has the versions and the type of the computer, but no names.
+
+## Statistics and debugging
+
+Every 60 minutes, and when the connection to the display ends, the service
+writes a line like this into its log, if anything happened in this time:
+
+```
+stats minutes=60.00 updates=742 kb=2210.5 update_ms=24.1 update_max_ms=171.9 polls=171240 poll_ms=1.13 taps=6 errors=0 reconnects=0 cpu=9.2 rss_mb=41.3
+```
+
+| Name | Meaning |
+|---|---|
+| `minutes` | the time this line is about, like everything else in it. An interval in which nothing happened has no line and counts nowhere |
+| `updates`, `kb` | changes of the picture and their size (KB = 1000 bytes) |
+| `update_ms`, `update_max_ms` | time for one, from reading the X screen to the last answer of the display: mean and longest |
+| `polls`, `poll_ms` | how often the display was asked for touches, and the mean time until it answered |
+| `taps` | touches that became a click |
+| `errors` | errors in the log that ended the connection or prevented a new one; each counts once per outage |
+| `reconnects` | how often the display worked again after that, or after a restart of Xvfb |
+| `cpu` | time the bridge computed, in percent of one core |
+| `rss_mb` | memory of the bridge in MB |
+
+The lines are made for programs, too: always these names in this order, with
+a number behind each. `--stats MINUTES` changes the interval, `--stats 0` turns the
+lines off. `--debug` logs every touch and the areas of every update; that is a
+lot, so only use it while looking for a problem. Both go into `MEL007_ARGS` in
+`/etc/default/mel007`.
+
 ## Firmware updates from the Pi
 
 Take the newest version on the
@@ -283,7 +335,8 @@ below are for the folder of this repository.
 * Compares it with what the display shows, in 16-row stripes, and merges
   neighbouring areas. Each area goes out as BLIT_PAL (as BLIT_RLE to
   firmware before 0.3.3), or as plain BLIT where that is not longer; frames
-  up to 64 KB.
+  up to 64 KB. While one frame is on its way, a second thread encodes the next
+  ones (`--one-thread` turns that off).
 * At most 20 updates per second (`--fps`); touch is also polled between
   the pieces of a large update.
 * Touch: a press counts after 2 readings in a row, a release after 2
@@ -305,4 +358,6 @@ Offline tests against the simulated display
 `python -m unittest discover -s tests -v`. `test_mel007_screen.py` covers
 XWD variants, encodings, area detection, touch filter, calibration and the
 update through the bootloader; `test_reconnect.py` covers what happens when
-the display hangs, restarts or is unplugged and when the X server goes away.
+the display hangs, restarts or is unplugged and when the X server goes away;
+`test_encoding.py` compares the bytes on the wire with those of simple
+encoders; `test_bench.py` covers the benchmark.

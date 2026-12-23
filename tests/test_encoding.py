@@ -123,7 +123,7 @@ class PictureTest(unittest.TestCase):
             device.pal = pal
             source = ms.ArraySource(None)
             bridge = ms.Bridge(device, source, ahead=ahead)
-            shown = None
+            shown, size = None, 0
             for i, picture in enumerate(pictures):
                 with self.subTest(pal=pal, ahead=ahead, picture=i):
                     sent.clear()
@@ -133,6 +133,9 @@ class PictureTest(unittest.TestCase):
                     self.assertEqual([len(f) for f in sent], [len(f) for f in expected])
                     self.assertEqual(sent, expected)
                     shown = picture
+                    # without the sync byte, command, length and CRC
+                    size += sum(len(frame) - 5 for frame in expected)
+                    self.assertEqual((bridge.stats.updates, bridge.stats.bytes), (i + 1, size))
             bridge.close()
 
 
