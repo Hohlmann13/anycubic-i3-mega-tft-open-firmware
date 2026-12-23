@@ -427,6 +427,24 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(name, sim.fw_name)
         self.assertFalse(sim.bootloader)
 
+    def test_restart_after_a_hang_is_logged(self):
+        sim, dev = device(hang=True)
+        logged = []
+        with mock.patch.object(ms, "log", logged.append):
+            self.open_with(dev)
+            self.assertEqual(logged, ["the display restarted by itself after a hang (watchdog)"])
+            self.open_with(dev)
+        self.assertEqual(len(logged), 1)            # only the first PING says so
+        self.assertFalse(sim.hang)
+
+    def test_hang_is_forgotten_after_an_update(self):
+        sim, dev = device(hang=True)
+        dev.request(mh.CMD_BOOTLOADER)
+        self.assertTrue(sim.bootloader)
+        sim.bootloader = False                      # as after RUN
+        dev.ping()
+        self.assertFalse(dev.hang)
+
     def test_rescue_mode_is_left_alone(self):
         sim, dev = device()
         sim.bootloader = sim.rescue = True
