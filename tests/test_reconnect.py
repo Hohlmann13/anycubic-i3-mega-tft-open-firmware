@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -773,6 +774,7 @@ class ReconnectTest(LineTest):
         """Nothing stays open or pressed."""
         self.assertFalse(any(p.is_open for p in self.line.ports))
         self.assertTrue(all(fb.f.closed for fb in self.framebuffers))
+        self.assertFalse([t for t in threading.enumerate() if "mel007" in t.name])
         self.assertEqual(self.x.connections, [])
         self.assertFalse(self.x.pressed)
 
@@ -1046,6 +1048,22 @@ class ReconnectTest(LineTest):
             self.run_bridge(12)
         self.assert_shown()
         self.assertEqual(self.logs.count("python3-xlib missing, using xdotool"), 1)
+
+    def test_one_thread(self):
+        """A second one encodes the picture, but not with --one-thread."""
+        threads, encode = set(), ms.encode_block
+
+        def recorded(*args, **options):
+            threads.add(threading.current_thread().name)
+            return encode(*args, **options)
+
+        with mock.patch.object(ms, "encode_block", recorded):
+            self.run_bridge(3)
+            self.assertEqual(threads, {"mel007-encoder_0"})
+            threads.clear()
+            self.run_bridge(3, "--one-thread")
+            self.assertEqual(threads, {threading.current_thread().name})
+        self.assert_shown()
 
     def test_anything_at_any_time(self):
         """Faults on top of each other. No matter what happened: once all is

@@ -19,7 +19,9 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import argparse
 import collections
+import concurrent.futures
 import contextlib
+import functools
 import json
 import mmap
 import os
@@ -314,12 +316,21 @@ def encode_block(frame, block, use_pal):
     return cmd, struct.pack("<4H", *block) + data
 
 
-def send_rect(dev, frame, x, y, w, h, between=None):
-    """Sends one rectangle of frame, calls between() after each of its
-    blocks and returns the bytes sent."""
+def send_rect(dev, frame, x, y, w, h):
+    return send_rects(dev, frame, [(x, y, w, h)])
+
+
+def send_rects(dev, frame, rects, between=None, worker=None):
+    """Sends rectangles of frame block by block, calls between() after each
+    block and returns the bytes sent. A worker (an executor with one thread)
+    encodes the next blocks while one is on its way. An error in it comes
+    out here, when it is the turn of its block."""
+    encode = functools.partial(encode_block, frame, use_pal=getattr(dev, "pal", False))
+    blocks = [block for rect in rects for block in split_rect(*rect)]
+    # for a single block the way to the other thread and back is a waste
+    encoded = worker.map(encode, blocks) if worker and len(blocks) > 1 else map(encode, blocks)
     sent = 0
-    for block in split_rect(x, y, w, h):
-        cmd, payload = encode_block(frame, block, getattr(dev, "pal", False))
+    for cmd, payload in encoded:
         dev.request(cmd, payload)
         sent += len(payload)
         if between:
@@ -564,7 +575,7 @@ class Stopped(Exception):
 class Bridge:
     def __init__(self, dev, source, touch_filter=None, pointer=None,
                  max_fps=20.0, band=16, touch_interval=0.02, rotate=0,
-                 should_stop=lambda: False):
+                 should_stop=lambda: False, ahead=True):
         self.dev, self.source = dev, source
         self.rotate = rotate
         self.should_stop = should_stop
@@ -572,6 +583,10 @@ class Bridge:
         self.period = 1.0 / max_fps
         self.band = band
         self.touch_interval = touch_interval
+        # Only this thread talks to the display and to X. The other one encodes
+        # pictures that nobody changes any more; it starts when it is needed.
+        self.worker = (concurrent.futures.ThreadPoolExecutor(1, "mel007-encoder")
+                       if ahead else None)
         self.shown = None
         self.held = None                # where the mouse button is down
         self.last_touch = 0.0
@@ -583,17 +598,11 @@ class Bridge:
         cur = fit(rotate_frame(self.source.frame(), self.rotate))
         rects = dirty_rects(self.shown, cur, self.band)
         if rects:
-            shown, self.shown = self.shown, None    # unknown while sending
-            try:
-                for r in rects:
-                    self.bytes_sent += send_rect(self.dev, cur, *r,
-                                                 between=self.between_pieces)
-            except BaseException:
-                self.shown = None
-                raise
+            self.shown = None           # unknown until all of it has arrived
+            self.bytes_sent += send_rects(self.dev, cur, rects, self.between_pieces,
+                                          self.worker)
             self.shown = cur
             self.updates += 1
-            del shown
         return rects
 
     def between_pieces(self):
@@ -629,6 +638,13 @@ class Bridge:
                 self.pointer.event("up", *pos)
             except RuntimeError:        # X is gone, and the button with it
                 pass
+
+    def close(self):
+        """For the end, also after an error: no button stays down, no thread
+        stays behind. The display and X stay open."""
+        self.release()
+        if self.worker:
+            self.worker.shutdown(cancel_futures=True)
 
     def loop(self, ended=lambda: False):
         while not (self.should_stop() or ended()):
@@ -692,7 +708,8 @@ def show_screen(args, cal, connected, should_stop):
         # wait_release: a finger that stays on the screen while the bridge
         # starts over must not click a second time
         bridge = Bridge(dev, fb, TouchFilter(cal, wait_release=True), pointer,
-                        max_fps=args.fps, rotate=args.rotate, should_stop=should_stop)
+                        max_fps=args.fps, rotate=args.rotate, should_stop=should_stop,
+                        ahead=not args.one_thread)
         bridge.update()
         connected()
         log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
@@ -708,9 +725,7 @@ def show_screen(args, cal, connected, should_stop):
         if not should_stop():
             log("Xvfb restarted, reopening")
     finally:
-        if bridge is not None:
-            bridge.release()
-        for obj in (pointer, fb, dev):
+        for obj in (bridge, pointer, fb, dev):
             if obj is not None:
                 obj.close()
 
@@ -894,6 +909,8 @@ def make_parser():
     p.add_argument("--rotate", type=int, choices=ROTATIONS, default=0,
                    help="turn the picture clockwise by this many degrees; 90 "
                         "and 270 need a portrait X screen (320x480)")
+    p.add_argument("--one-thread", action="store_true",
+                   help="do not encode the next part of a picture while one is sent")
     bench = p.add_argument_group("only for bench")
     bench.add_argument("--quick", action="store_true",
                        help="fewer repetitions: about 15 s instead of up to a minute")

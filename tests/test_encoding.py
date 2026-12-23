@@ -1,5 +1,6 @@
 # Tests that the fast ways to the bytes on the wire give the same bytes as the
-# simple ones: CRC, palettes and the frames of whole pictures.
+# simple ones: CRC, palettes and the frames of whole pictures, also when a
+# second thread encodes them.
 #
 #   python -m unittest discover -s tests -v
 import array
@@ -8,10 +9,12 @@ import itertools
 import os
 import struct
 import sys
+import threading
 import unittest
 from unittest import mock
 
 import numpy as np
+import serial
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for _d in ("tools", "pi"):
@@ -107,21 +110,22 @@ class PictureTest(unittest.TestCase):
         pictures = [page, testpics.page(1), page, testpics.label_change(page), page, pressed,
                     testpics.noise()[:, ::-1], testpics.solid(0x1234), testpics.checker(),
                     ms.test_pattern()]
-        for pal in (False, True):
+        for pal, ahead in itertools.product((False, True), repeat=2):
             sent = []
 
             class Recorder(Mel007Sim):
                 def write(self, data, sent=sent):
+                    assert not self.outbuf, "the answer before was not read"
                     sent.append(bytes(data))
                     return super().write(data)
 
             device = mh.Mel007(None, ser=Recorder(pal=pal))
             device.pal = pal
             source = ms.ArraySource(None)
-            bridge = ms.Bridge(device, source)
+            bridge = ms.Bridge(device, source, ahead=ahead)
             shown = None
             for i, picture in enumerate(pictures):
-                with self.subTest(pal=pal, picture=i):
+                with self.subTest(pal=pal, ahead=ahead, picture=i):
                     sent.clear()
                     source.picture = picture
                     bridge.update()
@@ -129,6 +133,141 @@ class PictureTest(unittest.TestCase):
                     self.assertEqual([len(f) for f in sent], [len(f) for f in expected])
                     self.assertEqual(sent, expected)
                     shown = picture
+            bridge.close()
+
+
+class AheadTest(unittest.TestCase):
+    """The second thread of the bridge. A page has five blocks."""
+
+    def setUp(self):
+        self.sim = Mel007Sim(pal=True)
+        self.device = mh.Mel007(None, ser=self.sim)
+        self.device.ping_raw()
+        self.source = ms.ArraySource(testpics.page(0))
+        self.pointer = ms.NoPointer()
+        self.stop = False
+        self.bridge = ms.Bridge(self.device, self.source, ms.TouchFilter(ms.Calibration()),
+                                self.pointer, touch_interval=0, should_stop=lambda: self.stop)
+        self.other = self.source.picture ^ 0xFFFF       # every pixel has to change
+        self.bridge.shown = self.other
+        self.addCleanup(self.bridge.close)
+        self.commands = []              # requests, in their order
+        self.encoded = []               # (thread, block)
+        self.before_request = self.before_encoding = lambda n: None
+        request, encode = self.device.request, ms.encode_block
+
+        def recorded_request(cmd, payload=b""):
+            self.commands.append(cmd)
+            if cmd != mh.CMD_TOUCH:
+                self.before_request(len(self.commands) - self.commands.count(mh.CMD_TOUCH))
+            return request(cmd, payload)
+
+        def recorded_encode(frame, block, use_pal):
+            self.before_encoding(len(self.encoded) + 1)
+            self.encoded.append((threading.current_thread(), block))
+            return encode(frame, block, use_pal)
+
+        self.device.request = recorded_request
+        patch = mock.patch.object(ms, "encode_block", recorded_encode)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def assert_works_again(self):
+        """The next update sends everything."""
+        self.assertIsNone(self.bridge.shown)
+        self.before_request = self.before_encoding = lambda n: None
+        self.sim.outbuf.clear()
+        self.sim.inbuf.clear()
+        self.assertEqual(self.bridge.update(), [(0, 0, W, H)])
+        np.testing.assert_array_equal(self.sim.fb, self.source.picture)
+        self.bridge.shown = self.other  # for the next error
+
+    def test_next_block_is_encoded_while_one_is_sent(self):
+        ready = [threading.Event() for _ in range(7)]
+        self.before_encoding = lambda n: ready[n].set()
+        self.before_request = lambda n: self.assertTrue(n == 5 or ready[n + 1].wait(10), n)
+        self.bridge.update()
+        np.testing.assert_array_equal(self.sim.fb, self.source.picture)
+        # one frame at a time, and touches in between
+        self.assertEqual(self.commands, [mh.CMD_BLIT_PAL, mh.CMD_TOUCH] * 5)
+
+    def test_one_thread_for_all_updates(self):
+        for n in range(1, 4):
+            self.source.picture = testpics.page(n)
+            self.bridge.update()
+        threads = {thread for thread, _ in self.encoded}
+        self.assertEqual(len(threads), 1)
+        self.assertNotIn(threading.current_thread(), threads)
+        self.bridge.close()
+        self.assertFalse(threads.pop().is_alive())
+
+    def test_no_thread_for_a_single_block(self):
+        self.source.picture = testpics.solid(0)
+        self.bridge.shown = self.source.picture.copy()
+        self.source.picture[100:130, 60:160] = 1
+        before = threading.active_count()
+        self.assertEqual(self.bridge.update(), [(60, 100, 100, 30)])
+        self.assertEqual([thread for thread, _ in self.encoded], [threading.current_thread()])
+        self.assertEqual(threading.active_count(), before)
+
+    def test_error_while_encoding(self):
+        """Comes out as it is, after the blocks before were sent."""
+        for ahead in (True, False):
+            if not ahead:
+                self.bridge.worker = None
+            for error in (MemoryError, ValueError):
+                with self.subTest(ahead=ahead, error=error):
+                    def fail(n, error=error):
+                        if n == 3:
+                            raise error("in block 3")
+
+                    self.commands.clear()
+                    self.encoded.clear()
+                    self.before_encoding = fail
+                    with self.assertRaisesRegex(error, "in block 3"):
+                        self.bridge.update()
+                    self.assertEqual(self.commands, [mh.CMD_BLIT_PAL, mh.CMD_TOUCH] * 2)
+                    self.assert_works_again()
+
+    def test_error_while_sending(self):
+        for error in (serial.SerialException, mh.Mel007Error, KeyboardInterrupt):
+            for block in (1, 3, 5):
+                with self.subTest(error=error, block=block):
+                    def fail(n, error=error, block=block):
+                        if n == block:
+                            raise error("block")
+
+                    self.commands.clear()
+                    self.before_request = fail
+                    with self.assertRaises(error):
+                        self.bridge.update()
+                    self.assertEqual(self.commands.count(mh.CMD_BLIT_PAL), block)
+                    self.assert_works_again()
+
+    def test_stopped_between_blocks(self):
+        """What is not encoded yet is not needed any more."""
+        go_on = threading.Event()
+        self.before_encoding = lambda n: n < 3 or go_on.wait(10)
+        shutdown = self.bridge.worker.shutdown
+
+        def shutdown_during_block_3(**options):
+            shutdown(**dict(options, wait=False))
+            go_on.set()
+            shutdown(**options)
+
+        def stop(n):
+            self.stop = n == 2
+
+        self.before_request = stop
+        self.bridge.worker.shutdown = shutdown_during_block_3
+        with self.assertRaises(ms.Stopped):
+            try:
+                self.bridge.update()
+            finally:                    # while Stopped is on its way, like the service
+                self.bridge.close()
+        self.assertIsNone(self.bridge.shown)
+        self.assertEqual(self.commands.count(mh.CMD_BLIT_PAL), 2)
+        self.assertLessEqual(len(self.encoded), 3)
 
 
 class CrcTest(unittest.TestCase):

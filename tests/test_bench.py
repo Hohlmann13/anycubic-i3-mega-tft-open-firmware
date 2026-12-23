@@ -9,10 +9,12 @@ import os
 import platform
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
 import numpy as np
+import serial
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for _d in ("tools", "pi", "tests"):
@@ -92,6 +94,49 @@ class BenchTest(reconnect.LineTest):
         for key, value in (("bytes", 1000), ("ms", 200), ("max_ms", 300), ("kb_s", 5),
                            ("cpu_ms", 20), ("cpu_percent", 10)):
             self.assertAlmostEqual(r[key], value, msg=key)
+
+    def watch_encoding(self, what):
+        """Calls what(name of the thread) for every block that is encoded."""
+        encode = ms.encode_block
+
+        def watched(*args, **options):
+            what(threading.current_thread().name)
+            return encode(*args, **options)
+
+        patch = mock.patch.object(ms, "encode_block", watched)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_with_and_without_second_thread(self):
+        threads, measure = set(), bench.measure
+
+        def measured(send, items):
+            threads.clear()             # these blocks were encoded beforehand
+            return dict(measure(send, items), threads=set(threads))
+
+        self.watch_encoding(threads.add)
+        dev = mh.Mel007("/dev/mel007")
+        with mock.patch.object(bench, "measure", measured):
+            results = bench.bench(dev, quick=True)
+        dev.close()
+        self.assertEqual(results["page"]["threads"], {"mel007-encoder_0"})
+        self.assertEqual(results["page_one_thread"]["threads"],
+                         {threading.current_thread().name})
+
+    def test_no_thread_stays_behind(self):
+        """Not even after an error: another program may go on after it."""
+        def unplug(thread):
+            if "mel007" in thread:
+                self.line.unplug()
+
+        self.watch_encoding(unplug)
+        dev = mh.Mel007("/dev/mel007")
+        self.addCleanup(dev.close)
+        with self.assertRaises(serial.SerialException):
+            try:
+                bench.bench(dev, quick=True)
+            finally:                    # the error still holds on to the bridge
+                self.assertFalse([t for t in threading.enumerate() if "mel007" in t.name])
 
     def test_changed_areas(self):
         page = bench.testpics.page(0)

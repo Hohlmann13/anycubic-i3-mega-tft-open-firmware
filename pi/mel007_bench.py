@@ -8,6 +8,7 @@
 #   sudo systemctl start mel007-screen
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import contextlib
 import json
 import os
 import platform
@@ -23,6 +24,7 @@ MEASUREMENTS = {                # key in the JSON file -> text in the tables
     "page_pal": "page, only BLIT_PAL",
     "page_rle": "page, only BLIT_RLE",
     "page": "page, whole bridge",
+    "page_one_thread": "same, --one-thread",
     "label": "changed label 100x30",
     "button": "pressed button 120x80",
     "idle": "no change",
@@ -75,6 +77,11 @@ def bench(dev, quick=False):
             dev.request(cmd, payload)
         return sum(len(payload) for _, payload in blocks)
 
+    def new_bridge(ahead):
+        """Compares, encodes, sends and asks for touches, like the service."""
+        return ms.Bridge(dev, source, ms.TouchFilter(ms.Calibration()), ms.NoPointer(),
+                         ahead=ahead)
+
     def update(picture):
         source.picture = picture
         before = bridge.bytes_sent
@@ -91,13 +98,15 @@ def bench(dev, quick=False):
     if dev.pal:
         results["page_pal"] = measure(send, repeated([encoded(p, True) for p in pages], rounds))
     results["page_rle"] = measure(send, repeated([encoded(p, False) for p in pages], rounds))
-    # comparing, encoding, sending and asking for touches, like the service
     source = ms.ArraySource(None)
-    bridge = ms.Bridge(dev, source, ms.TouchFilter(ms.Calibration()), ms.NoPointer())
-    results["page"] = measure(update, repeated(pages, rounds))
-    results["label"] = measure(update, repeated(labels, 2 * rounds))
-    results["button"] = measure(update, repeated([pressed_button(pages[0]), pages[0]], 4 * rounds))
-    results["idle"] = measure(update, pages[:1] * (21 if quick else 51))
+    with contextlib.closing(new_bridge(ahead=False)) as bridge:
+        results["page_one_thread"] = measure(update, repeated(pages, rounds))
+    with contextlib.closing(new_bridge(ahead=True)) as bridge:
+        results["page"] = measure(update, repeated(pages, rounds))
+        results["label"] = measure(update, repeated(labels, 2 * rounds))
+        results["button"] = measure(
+            update, repeated([pressed_button(pages[0]), pages[0]], 4 * rounds))
+        results["idle"] = measure(update, pages[:1] * (21 if quick else 51))
     noise = encoded(testpics.noise(), False)
     results["noise"] = measure(send, [noise[:1]] + [noise] * (1 if quick else 3))
     return results
