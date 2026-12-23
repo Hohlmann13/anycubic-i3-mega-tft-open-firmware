@@ -60,6 +60,7 @@ HANGS = {
 }
 ONLY_RESET = 5
 NOT_THE_NMI = "only the reset of the watchdog has helped, its interrupt (NMI) does not work"
+NO_RESTART = "no restart"
 HANG_LIMIT = 20             # seconds until the display has to answer again
 BOOTLOADER_WAIT = 20        # longer than any watchdog time-out (at most 13.1 s)
 # After this time without a byte every firmware has given up a frame that was
@@ -899,7 +900,7 @@ class Check:
                 self.ready("The display does not come back by itself. Switch it off and on again\n"
                            "(over USB: pull the cable out and put it in).")
                 self.connect(30)
-                return "hang %d: no restart" % how
+                return "hang %d: %s" % (how, NO_RESTART)
             try:
                 self.dev = mh.Mel007(self.args.port, timeout=1.5)
                 self.dev.ping_raw()
@@ -936,7 +937,7 @@ class Check:
             raise Skip("needs the test image mel007_hangtest.bin on the display")
         say("The display hangs %d times now, and has to come back by itself each time.\n"
             "Do not touch it." % len(HANGS))
-        wrong = list(filter(None, [self.hang(how) for how in HANGS]))
+        hangs, wrong = list(filter(None, [self.hang(how) for how in HANGS])), []
 
         say("Now the bootloader has to wait for %d s: nothing may restart it." % BOOTLOADER_WAIT)
         self.dev.enter_bootloader()
@@ -960,8 +961,11 @@ class Check:
             say("The display shows the test pattern: soft colours, a grid, six boxes, a red frame.")
             if self.ask(QUESTION, "test pattern after the restarts"):
                 wrong.append("wrong picture after the restarts")
-        if wrong:
-            raise Failed("; ".join(wrong))
+        if hangs and not wrong and not any(text.endswith(NO_RESTART) for text in hangs):
+            # Only not in the way that was expected. Older firmware has no watchdog at all.
+            self.record["excused"] = "no reason to go back: the display came back every time"
+        if hangs + wrong:
+            raise Failed("; ".join(hangs + wrong))
 
     # ---- writing a firmware ----
 

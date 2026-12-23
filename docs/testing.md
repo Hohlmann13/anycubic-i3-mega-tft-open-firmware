@@ -130,7 +130,8 @@ files are optional:
 * SLOW (a slower bus) is offered if a picture is wrong. If it helps, it is the one that
   stays: `link` and `speed` are repeated with it, and the other steps go on with it.
 * OLD is offered at the end if something has failed that neither SLOW nor a calibration
-  of the touch solves.
+  of the touch solves. A display that came back after every hang, only not in the way that
+  `watchdog` expects, is no reason for OLD either: firmware before 0.5.0 has no watchdog.
 
 ## Endurance test
 

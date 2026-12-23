@@ -563,6 +563,7 @@ class WatchdogTest(CheckTest):
         """But it must not stay on the display."""
         self.assertEqual(self.check("--steps", "watchdog"), 1)
         self.assertEqual(self.results, [("watchdog", "passed")])
+        self.assertEqual(self.of("watchdog")["excused"], "")
         self.assertEqual((self.end["result"], self.end["reason"]),
                          ("FAILED", "the test image must not stay on the display"))
         self.assertIn("--flash mel007.bin", self.out)
@@ -926,6 +927,22 @@ class FlashTest(CheckTest):
                 self.assertEqual(self.round("--back", self.file(OLD)), 1)
                 self.assertEqual(self.on_display(), OLD if goes_back else NEW)
                 self.assertEqual("This has failed: touch." in self.out, goes_back)
+
+    def test_round_with_a_watchdog_that_helps_in_another_way(self):
+        """That is no reason to go back to a firmware without one, but no restart is."""
+        def again():
+            self.sim.switch_on(False)
+            return ""
+
+        for name, value, goes_back in (("nmi", False, False), ("tells", False, False),
+                                       ("watchdog", None, True)):
+            with self.subTest(name), mock.patch.object(self.sim, name, value):
+                self.sim.install(OLD)
+                self.assertEqual(self.round("--hangtest", self.file(HANG), "--back", self.file(OLD),
+                                            answers=[("Switch it off and on", again)] * 5), 1)
+                self.assertEqual(self.of("watchdog")["result"], "FAILED")
+                self.assertEqual(self.on_display(), OLD if goes_back else NEW)
+                self.assertEqual("This has failed: watchdog." in self.out, goes_back)
 
     def test_round_goes_back(self):
         options = ("--hangtest", self.file(HANG), "--back", self.file(OLD))
