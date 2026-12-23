@@ -215,28 +215,58 @@ def dirty_rects(shown, cur, band=16):
     return merged
 
 
+def split_runs(pixels, longest):
+    """Colours and lengths of the runs of equal pixels in a 1-D array, which
+    must not be empty. Runs that are longer than longest are divided."""
+    starts = np.concatenate(([0], np.flatnonzero(pixels[1:] != pixels[:-1]) + 1))
+    lengths = np.diff(starts, append=len(pixels))
+    colors = pixels[starts]
+    if lengths.max() > longest:
+        pieces = (lengths + longest - 1) // longest
+        colors = np.repeat(colors, pieces)
+        divided = np.full(len(colors), longest, np.int64)
+        divided[np.cumsum(pieces) - 1] = lengths - longest * (pieces - 1)
+        lengths = divided
+    return colors, lengths
+
+
 RUN = np.dtype([("n", "u1"), ("c", "<u2")])        # packed, 3 bytes
 
 
 def rle_encode(pixels):
     """Runs (count - 1, colour) with count 1..256 for a 1-D uint16 array."""
-    n = len(pixels)
-    if n == 0:
+    if len(pixels) == 0:
         return b""
-    starts = np.concatenate(([0], np.flatnonzero(pixels[1:] != pixels[:-1]) + 1))
-    lengths = np.diff(np.concatenate((starts, [n])))
-    pieces = (lengths + 255) // 256
-    colors = np.repeat(pixels[starts], pieces)
-    counts = np.full(len(colors), 256, dtype=np.int64)
-    counts[np.cumsum(pieces) - 1] = lengths - 256 * (pieces - 1)
+    colors, lengths = split_runs(pixels, 256)
     out = np.empty(len(colors), RUN)
-    out["n"] = counts - 1
+    out["n"] = lengths - 1
     out["c"] = colors
     return out.tobytes()
 
 
 PAL_SIZE = 128            # palette entries in BLIT_PAL
 PAL_MAX_REPEAT = 8192     # longest repeat code
+# Up to this many runs (a page has about 2500 in 64 KB) it is faster to sort
+# them than to go through tables with an entry for each of the 65536 colours.
+PAL_SORT = 4000
+
+
+def palette(colors):
+    """The PAL_SIZE most frequent colours, the smaller one first where two are
+    equally frequent, and for each item of colors its index there or -1."""
+    if len(colors) <= PAL_SORT:
+        used, place, counts = np.unique(colors, return_inverse=True, return_counts=True)
+    else:
+        counts = np.bincount(colors)
+        used = np.flatnonzero(counts)
+        counts = counts[used]
+        table = np.empty(0x10000, np.int32)
+        table[used] = np.arange(len(used))
+        place = table[colors]
+    first = np.argsort(-counts, kind="stable")[:PAL_SIZE]
+    index = np.full(len(used), -1, np.int16)
+    index[first] = np.arange(len(first))
+    return used[first], index[place]
 
 
 def pal_encode(pixels):
@@ -244,40 +274,25 @@ def pal_encode(pixels):
     PAL_SIZE colours that start the most runs as palette, each run as its
     first pixel (1 byte from the palette, else 3 bytes) plus a repeat code
     for the rest (1 byte up to 64, else 2 bytes)."""
-    n = len(pixels)
-    if n == 0:
+    if len(pixels) == 0:
         return b"\x00"
-    starts = np.concatenate(([0], np.flatnonzero(pixels[1:] != pixels[:-1]) + 1))
-    lengths = np.diff(np.concatenate((starts, [n])))
-    # split runs longer than first pixel + longest repeat
-    pieces = (lengths + PAL_MAX_REPEAT) // (PAL_MAX_REPEAT + 1)
-    colors = np.repeat(pixels[starts], pieces)
-    run = np.full(len(colors), PAL_MAX_REPEAT + 1, np.int64)
-    run[np.cumsum(pieces) - 1] = lengths - (PAL_MAX_REPEAT + 1) * (pieces - 1)
-
-    counts = np.bincount(colors, minlength=0x10000)
-    used = np.flatnonzero(counts)
-    pal = used[np.argsort(-counts[used], kind="stable")][:PAL_SIZE]
-    index = np.full(0x10000, -1, np.int16)
-    index[pal] = np.arange(len(pal))
-    idx = index[colors]
-    rep = run - 1
-    head = np.where(idx >= 0, 1, 3)
-    tail = np.where(rep == 0, 0, np.where(rep <= 64, 1, 2))
-    off = np.concatenate(([0], np.cumsum(head + tail)[:-1]))
-    out = np.zeros(int((head + tail).sum()), np.uint8)
-    lit = idx < 0
-    out[off[~lit]] = idx[~lit]
-    out[off[lit]] = 0xFF
-    out[off[lit] + 1] = colors[lit] & 0xFF
-    out[off[lit] + 2] = colors[lit] >> 8
-    t = off + head
-    short = tail == 1
-    out[t[short]] = 0x80 | (rep[short] - 1)
-    long_ = tail == 2
-    out[t[long_]] = 0xC0 | ((rep[long_] - 1) >> 8)
-    out[t[long_] + 1] = (rep[long_] - 1) & 0xFF
-    return bytes([len(pal)]) + pal.astype("<u2").tobytes() + out.tobytes()
+    colors, lengths = split_runs(pixels, 1 + PAL_MAX_REPEAT)
+    pal, index = palette(colors)
+    repeat = lengths - 1
+    # all bytes a run can need, a row for each run, and which of them it needs
+    data = np.empty((len(colors), 5), np.uint8)
+    needed = np.empty(data.shape, bool)
+    data[:, 0] = index & 0xFF           # 0xFF (from -1): the colour follows
+    data[:, 1] = colors & 0xFF
+    data[:, 2] = colors >> 8
+    data[:, 3] = np.where(repeat <= 64, 0x80 | (repeat - 1) & 0x3F, 0xC0 | (repeat - 1) >> 8)
+    data[:, 4] = (repeat - 1) & 0xFF
+    needed[:, 0] = True
+    needed[:, 1] = needed[:, 2] = index < 0
+    needed[:, 3] = repeat > 0
+    needed[:, 4] = repeat > 64
+    return (bytes([len(pal)]) + pal.astype("<u2").tobytes()
+            + data[needed].tobytes())
 
 
 def split_rect(x, y, w, h):
