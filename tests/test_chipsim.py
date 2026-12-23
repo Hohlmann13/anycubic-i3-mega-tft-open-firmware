@@ -139,6 +139,12 @@ class StrictnessTest(unittest.TestCase):
         push_and_pop = run([0xB5FF, 0xBCFF] + STOP)         # r0-r7 and lr
         self.assertEqual(push_and_pop.stack_low, SRAM_END - 36)
 
+    def test_time_without_interrupts(self):
+        self.assertEqual(run(STOP).blocked, 0)
+        nops = [0xBF00] * 10
+        code = [0xB672] + nops + [0xB662] + nops + [0xB672, 0xB662]     # cpsid, cpsie
+        self.assertEqual(run(code + STOP).blocked, 11)
+
 
 class UnitTest(unittest.TestCase):
     """What the firmware does not need today and the next one may rely on."""

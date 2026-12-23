@@ -212,6 +212,10 @@ class UsbHost : Host
         device = chip.Usb;
         session = new Process(chip, Session());
         listener = new Process(chip, Listen());
+        if (Options.UartNoise > 0)
+            new Process(chip, DisturbUart());
+        if (Options.ControlNoise > 0)
+            new Process(chip, DisturbControl());
     }
 
     public override void Wake()
@@ -223,6 +227,26 @@ class UsbHost : Host
     static double PacketTime(int size)
     {
         return (size + 13) * 8 / 12.0;          // full speed, 13 bytes around the data
+    }
+
+    double busFree;                             // when the last packet has passed
+
+    /* Time until a packet of this size has passed. Only one at a time is on the
+     * bus: that of the other process may have to pass first. Less than 1 us is
+     * our own last packet, events are up to an instruction late. */
+    double Pass(int size)
+    {
+        double wait = busFree - Time;
+        wait = (wait < 1 ? 0 : wait) + PacketTime(size);
+        busFree = Time + wait;
+        return wait;
+    }
+
+    /* Pause before the same packet is sent again after a NAK. The packet itself
+     * takes its time again, however eager the host is. */
+    double RetryPause(int size)
+    {
+        return Math.Max(Options.Nak - PacketTime(size), 0);
     }
 
     IEnumerable<double> Session()
@@ -238,11 +262,12 @@ class UsbHost : Host
 
     /* ---- control transfers ---- */
 
+    readonly byte[] none = new byte[0];
+    readonly byte[] lineCoding = { 0x40, 0x42, 0x0F, 0x00, 0, 0, 8 };       // 1000000 baud 8N1
+
     /* About what Linux does with a new serial port. */
     IEnumerable<double> Enumerate()
     {
-        byte[] none = new byte[0];
-        byte[] lineCoding = { 0x40, 0x42, 0x0F, 0x00, 0, 0, 8 };        // 1000000 baud 8N1
         IEnumerable<double>[] steps = {
             ResetBus(),
             Transfer(0x80, 0x06, 0x0100, 0, 64, none),                  // device descriptor
@@ -255,7 +280,7 @@ class UsbHost : Host
             Transfer(0x80, 0x06, 0x0300, 0, 255, none),                 // languages
             Transfer(0x80, 0x06, 0x0301, 0x0409, 255, none),            // product name
             Transfer(0x80, 0x06, 0x0307, 0x0409, 255, none),            // no such string: STALL
-            Transfer(0x00, 0x09, 1, 0, 0, none),                        // set configuration
+            Configure(),
             Transfer(0x21, 0x22, 3, 0, 0, none),                        // DTR, RTS
             Transfer(0x21, 0x20, 0, 0, 7, lineCoding),
             Transfer(0xA1, 0x21, 0, 0, 7, none),
@@ -263,6 +288,14 @@ class UsbHost : Host
         foreach (IEnumerable<double> step in steps)
             foreach (double wait in step)
                 yield return wait;
+    }
+
+    /* SET_CONFIGURATION: both ends start again with DATA0. */
+    IEnumerable<double> Configure()
+    {
+        foreach (double wait in Transfer(0x00, 0x09, 1, 0, 0, none))
+            yield return wait;
+        sendData1 = expectData1 = false;
     }
 
     IEnumerable<double> ResetBus()
@@ -286,7 +319,7 @@ class UsbHost : Host
         List<byte> reply = new List<byte>();
         bool toHost = (type & 0x80) != 0, data1 = true;
 
-        yield return PacketTime(setup.Length);
+        yield return Pass(setup.Length);
         handshake = device.Setup(address, setup);
         if (toHost)
             do {
@@ -326,11 +359,12 @@ class UsbHost : Host
     IEnumerable<double> Try(Func<Handshake> transaction)
     {
         double start = Time;
-        yield return PacketTime(0);
+        yield return Pass(0);
         while ((handshake = transaction()) == Handshake.Nak) {
             if (Time - start > 500000)
                 throw new ModelError("USB host: a control transfer gets no further");
-            yield return Options.Nak;
+            yield return RetryPause(0);
+            yield return Pass(0);
         }
         if (handshake == Handshake.None)
             throw new ModelError("USB host: no answer from address " + address);
@@ -349,13 +383,17 @@ class UsbHost : Host
         for (int sent = 0; sent < data.Length; ) {
             int size = Math.Min(Options.Packet, data.Length - sent);
             Packets++;
+            if (Options.Empty > 0 && Packets % Options.Empty == 0)
+                size = 0;
             int copies = Options.Repeat > 0 && Packets % Options.Repeat == 0 ? 2 : 1;
             for (; copies > 0; copies--) {      // the second one only if our host missed the ACK
-                yield return (sent > 0 ? Options.Gap : 0) + PacketTime(size);
+                yield return sent > 0 ? Options.Gap : 0;
+                yield return Pass(size);
                 handshake = device.Send(address, BulkOut, sendData1, data, sent, size);
                 while (handshake == Handshake.Nak) {
                     Naks++;
-                    yield return Options.Nak;
+                    yield return RetryPause(size);
+                    yield return Pass(size);
                     handshake = device.Send(address, BulkOut, sendData1, data, sent, size);
                 }
                 if (handshake != Handshake.Ack)
@@ -363,7 +401,36 @@ class UsbHost : Host
             }
             sendData1 = !sendData1;
             sent += size;
+            if (Packets == Options.ResetAfter || Packets == Options.ConfigureAfter) {
+                foreach (double wait in Packets == Options.ResetAfter ? Enumerate() : Configure())
+                    yield return wait;
+                yield break;                    // the rest of the request is lost
+            }
         }
+    }
+
+    /* Bytes on J1 while the host uses USB, as fast as the UART can. Nobody
+     * should do that; the display has to survive it. */
+    IEnumerable<double> DisturbUart()
+    {
+        while (Packets == 0)
+            yield return 100;
+        for (int i = 0; i < Options.UartNoise; i++) {
+            yield return UartUnit.MicrosPerByte;
+            Chip.Uart.Receive((byte)i);
+        }
+    }
+
+    /* Other programs look at the display while the pictures come: they read the
+     * descriptors, which takes the firmware longest, and open the port. */
+    IEnumerable<double> DisturbControl()
+    {
+        while (Packets == 0)
+            yield return 100;
+        for (int i = 0; i < Options.ControlNoise; i++)
+            foreach (double wait in i % 2 == 0 ? Transfer(0x80, 0x06, 0x0200, 0, 255, none)
+                                               : Transfer(0x21, 0x20, 0, 0, 7, lineCoding))
+                yield return wait;
     }
 
     /* Runs next to the session: fetches every packet the display offers. */
