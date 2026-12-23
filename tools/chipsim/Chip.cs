@@ -75,6 +75,7 @@ class Chip
     public readonly List<Restart> Restarts = new List<Restart>();
     public readonly List<string> Faults = new List<string>();       // see Options.HardFault
     public readonly List<string> IgnoredWrites = new List<string>();
+    public readonly List<string> RiskyWrites = new List<string>();
 
     readonly uint[] flash = new uint[FlashSize / 4];
     readonly uint[] sram = new uint[SramSize / 4];
@@ -176,9 +177,15 @@ class Chip
         restart = null;
     }
 
-    public void NoteIgnoredWrite(uint address)
+    /* Does the chip accept this write to something write-protected? */
+    public bool MayWriteProtected(uint address)
     {
-        IgnoredWrites.Add(Hex(address) + " (PC 0x" + Cpu.Address.ToString("x4") + ")");
+        string text = Hex(address) + " (PC 0x" + Cpu.Address.ToString("x4") + ")";
+        if (!Sys.Unlocked)
+            IgnoredWrites.Add(text);
+        else if (Sys.UnlockedByLuck)
+            RiskyWrites.Add(text);
+        return Sys.Unlocked;
     }
 
     public void Stop()

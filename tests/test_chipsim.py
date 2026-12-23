@@ -128,6 +128,20 @@ class StrictnessTest(unittest.TestCase):
         self.assertEqual(unlocked.ignored_writes, [])
         self.assertRegex(unlocked.error, "the CPU gets its clock from source 0")
 
+    def test_interrupts_while_unlocking(self):
+        """One between the keys would void them, so it is noted if it could come."""
+        tick = write(0xE000E014, 0xFFFFFF) + write(0xE000E010, 7)       # not before the end
+        off, on, target = [0xB672, 0xBF00], [0xB662, 0xBF00], 0x50000208    # cpsid, cpsie
+        for code, risky in (
+                (UNLOCK, 0), (tick + UNLOCK, 1), (tick + off + UNLOCK, 0),
+                (tick + off + UNLOCK + on, 0), (tick + UNLOCK[:8] + off + UNLOCK[8:], 1),
+                (tick + off + UNLOCK[:16] + on + UNLOCK[16:], 1),
+                (tick + UNLOCK + off + UNLOCK, 0)):
+            result = run(code + write(target, 1) + STOP)
+            self.assertEqual((len(result.risky_writes), result.ignored_writes), (risky, []))
+        # nothing that needs it
+        self.assertEqual(run(tick + UNLOCK + write(target, 1 << 17) + STOP).risky_writes, [])
+
     def test_time_limit(self):
         self.assertStops(FOREVER, "still running after 5 ms", limit_ms=5)
 

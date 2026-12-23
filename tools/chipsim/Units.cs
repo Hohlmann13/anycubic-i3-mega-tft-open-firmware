@@ -142,10 +142,8 @@ abstract class RegisterUnit : Unit
         uint before = Read(offset);
         Register register = registers[offset];
         uint refused = (before ^ value) & register.Locked;
-        if (refused != 0 && !Chip.Sys.Unlocked) {
-            Chip.NoteIgnoredWrite(Base + offset);
+        if (refused != 0 && !Chip.MayWriteProtected(Base + offset))
             value ^= refused;
-        }
         Refuse(offset, (before ^ value) & ~register.Modelled);
         register.Value = value;
         Changed(offset, value);
@@ -208,7 +206,9 @@ class SystemUnit : RegisterUnit
     }
 
     /* ---- write protection: 59h, 16h, 88h to REGWRPROT opens it, any other
-     * write in between or to it afterwards closes it ---- */
+     * write in between or to it afterwards closes it. An interrupt writes at
+     * least its stack frame, so one that comes in between closes it, too: it
+     * takes luck if the firmware does not keep them away. ---- */
 
     static readonly uint[] UnlockSequence = { 0x59, 0x16, 0x88 };
 
@@ -216,6 +216,8 @@ class SystemUnit : RegisterUnit
     {
         get { return unlockStep == UnlockSequence.Length; }
     }
+
+    public bool UnlockedByLuck { get; private set; }
 
     /* Called for every write, wherever it goes. */
     public void OtherWrite(uint address)
@@ -230,6 +232,9 @@ class SystemUnit : RegisterUnit
             unlockStep++;
         else
             unlockStep = value == UnlockSequence[0] ? 1 : 0;
+        if (unlockStep == 1)
+            UnlockedByLuck = false;
+        UnlockedByLuck |= Chip.Cpu.Interruptible;
     }
 
     /* ---- clocks ---- */
@@ -640,10 +645,8 @@ class WatchdogUnit : Peripheral
             throw Unknown(offset);
         Refuse(offset, value & ~(Interval | Enable | InterruptEnable | TimeoutFlag | ResetFlag
                                  | ResetEnable | CountAgain));      // debugger, wake-up
-        if (!Chip.Sys.Unlocked) {
-            Chip.NoteIgnoredWrite(Base + offset);
+        if (!Chip.MayWriteProtected(Base + offset))
             return;
-        }
         uint before = control;
         control = value & (Interval | Enable | InterruptEnable | ResetEnable);
         flags &= ~(value & (TimeoutFlag | ResetFlag));

@@ -326,6 +326,11 @@ class Cpu
             LongestBlocked = Math.Max(LongestBlocked, chip.Now - blockedFrom);
     }
 
+    public bool Interruptible
+    {
+        get { return chip.Core.MayInterrupt(exception, masked); }
+    }
+
     void TakeInterrupt()
     {
         int next = chip.Core.Next(exception, masked);

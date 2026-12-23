@@ -137,6 +137,7 @@ class FirmwareTest(unittest.TestCase):
         self.assertEqual([text for text in result.violations
                           if waits or "still selected after an answer" not in text], [])
         self.assertEqual(result.ignored_writes, [])
+        self.assertEqual(result.risky_writes, [])
         self.assertEqual(result.uart_overruns, 0)
         self.assertEqual(result.pixels_outside, 0)
         free = result.stack_low - chipsim.Elf(elf_of(IMAGE)).symbols["_ebss"]

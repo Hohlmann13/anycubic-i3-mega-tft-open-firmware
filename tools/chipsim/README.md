@@ -55,11 +55,12 @@ The run ends with an error that names the address and the program counter at
   a register: better an error than a value the real chip would never deliver.
 
 Some things do not end the run but are in the result: writes to
-write-protected registers, which the chip ignores (`ignored_writes`), what
-must not happen on the panel bus, like data lines that change while WR is low
-(`violations`), windows for pixels that do not lie on the panel
-(`bad_windows`), and bytes that the UART lost (`uart_overruns`). The SRAM starts
-with random content, as after power-on, `stack_low` is the lowest stack
+write-protected registers, which the chip ignores (`ignored_writes`), or would
+have ignored if an interrupt had come while the firmware unlocked them
+(`risky_writes`), what must not happen on the panel bus, like data lines that
+change while WR is low (`violations`), windows for pixels that do not lie on the
+panel (`bad_windows`), and bytes that the UART lost (`uart_overruns`). The SRAM
+starts with random content, as after power-on, `stack_low` is the lowest stack
 pointer of the run, `blocked` is the longest time in which an interrupt had to
 wait, in cycles, and `ports` tells how the pins are set up at the end.
 

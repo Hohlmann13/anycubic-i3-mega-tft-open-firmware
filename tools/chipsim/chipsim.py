@@ -314,6 +314,7 @@ class Result:
         self.bad_windows = fields["bad_windows"]    # windows that do not lie on the panel:
         self.bad_window_count = fields["bad_window_count"]  # the first ones as text, and all
         self.ignored_writes = fields["ignored_writes"]      # to write-protected registers
+        self.risky_writes = fields["risky_writes"]  # the same if an interrupt had come
         # how the pins are set up at the end: {"A": Port, ... "E": Port}
         self.ports = {name: Port(*registers) for name, registers in zip("ABCDE", fields["ports"])}
         self.panel_on = fields["panel_on"]

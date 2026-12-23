@@ -75,14 +75,23 @@ class CoreUnit : Unit
     {
         if (nmiPending && running != Nmi)
             return Nmi;
-        if (masked)
-            return 0;
+        return masked ? 0 : First(running, tickPending, pending & enabled);
+    }
+
+    /* Could an interrupt come right now? The NMI does not count: here it only
+     * comes to restart the chip. */
+    public bool MayInterrupt(int running, bool masked)
+    {
+        return !masked && First(running, tickEnabled && tickInterrupt, enabled) != 0;
+    }
+
+    int First(int running, bool tickWaiting, uint waiting)
+    {
         int next = 0, best = running == 0 ? MainProgram : priority[running];
-        if (tickPending && priority[SysTick] < best) {
+        if (tickWaiting && priority[SysTick] < best) {
             next = SysTick;
             best = priority[SysTick];
         }
-        uint waiting = pending & enabled;
         for (int number = FirstIrq; waiting != 0; number++, waiting >>= 1)
             if ((waiting & 1) != 0 && priority[number] < best) {
                 next = number;

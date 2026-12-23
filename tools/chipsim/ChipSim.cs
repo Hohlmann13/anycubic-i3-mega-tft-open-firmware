@@ -188,6 +188,7 @@ static class Program
         fields.Add("\"bad_windows\":" + List(panel.BadWindows.Select(Text)));
         fields.Add("\"bad_window_count\":" + panel.BadWindowCount);
         fields.Add("\"ignored_writes\":" + List(chip.IgnoredWrites.Select(Text)));
+        fields.Add("\"risky_writes\":" + List(chip.RiskyWrites.Select(Text)));
         fields.Add("\"ports\":" + List(Enumerable.Range(0, 5).Select(port => PortFields(chip, port))));
         fields.Add("\"panel_on\":" + Bool(panel.On));
         fields.Add("\"panel_format\":" + panel.Format);
