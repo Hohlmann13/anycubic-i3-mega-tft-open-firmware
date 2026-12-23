@@ -212,8 +212,9 @@ def bridge_frames(pictures, encoding="pal"):
 class BusTiming:
     """Shortest times on the panel bus in CPU cycles (None: never happened)."""
     FIELDS = ("low", "high", "period", "setup", "hold", "select_setup", "select_hold")
+    NEVER = (None,) * len(FIELDS)
 
-    def __init__(self, values=(None,) * len(FIELDS)):
+    def __init__(self, values=NEVER):
         (self.low, self.high, self.period, self.setup, self.hold,
          self.select_setup, self.select_hold) = values
 
