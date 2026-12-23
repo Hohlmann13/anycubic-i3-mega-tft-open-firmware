@@ -1010,12 +1010,14 @@ class ReconnectTest(LineTest):
         self.assert_clicks(1)
 
     def test_stopped_during_a_large_picture(self):
-        """Ends after the piece on its way, 64 KB or 1.1 s over J1."""
-        self.clock.after(1, lambda: self.draw(self.noise(1)))
-        self.assertLess(self.run_until_sigterm(1.3), 1.2)
-        self.assertRegex(self.logs[-1], "^stats .* updates=1 ")
-        self.start_x(self.noise(2))             # and during the first one
-        self.assertLess(self.run_until_sigterm(0.3), 1.2)
+        """Ends after the piece on its way: 64 KB, or 26 KB over J1."""
+        for self.sim.usb, seconds in (True, 1.2), (False, 0.6):
+            self.clock.after(1, lambda: self.draw(self.noise(1)))
+            self.assertLess(self.run_until_sigterm(1.3), seconds)
+            self.assertRegex(self.logs[-1], "^stats .* updates=1 ")
+            self.start_x(self.noise(2))         # and during the first one
+            self.assertLess(self.run_until_sigterm(0.3), seconds)
+            self.start_x(self.page(3))
         self.assertNotIn("retrying", " ".join(self.logs))
 
     def test_touched_during_a_large_picture(self):

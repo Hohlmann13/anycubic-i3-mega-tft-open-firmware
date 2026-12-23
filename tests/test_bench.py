@@ -136,6 +136,15 @@ class BenchTest(reconnect.LineTest):
             finally:                    # the error still holds on to the bridge
                 self.assertFalse([t for t in threading.enumerate() if "mel007" in t.name])
 
+    def test_smaller_pieces_over_j1(self):
+        """Else the display would lose a part of them, see frame_pixels()."""
+        self.sim.usb = False
+        dev = mh.Mel007("/dev/mel007")
+        dev.ping_raw()
+        results = bench.bench(dev, quick=True)
+        dev.close()
+        self.assertEqual(results["noise"]["bytes"], 2 * 480 * 320 + 12 * 8)
+
     def test_changed_areas(self):
         page = bench.testpics.page(0)
         self.assertEqual(ms.dirty_rects(page, bench.pressed_button(page)), [(60, 60, 120, 80)])

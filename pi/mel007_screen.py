@@ -297,9 +297,29 @@ def pal_encode(pixels):
             + data[needed].tobytes())
 
 
-def split_rect(x, y, w, h):
-    """The rectangle as blocks of rows that fit into one protocol frame."""
-    rows = max(1, (mh.MAX_PAYLOAD - 8) // (2 * w))
+# The most pixels in one protocol frame: as BLIT each of them takes two bytes.
+FRAME_PIXELS = (mh.MAX_PAYLOAD - 8) // 2
+# Over J1 nothing stops the bridge while the display draws, and the receive
+# buffer there holds 1 KB. A large area of one colour takes a few bytes, but so
+# much time that the buffer overflows. The rest of the frame is lost then, and
+# again whenever it is repeated. In the chip simulator frames of 14,000 pixels
+# always get through, whatever is in them and even with pessimistic timing.
+J1_PIXELS = 13000
+# Without its crystal the display is slower than the line. Then the whole frame
+# has to fit into the buffer.
+J1_PIXELS_NO_CRYSTAL = 480
+
+
+def frame_pixels(dev):
+    """The most pixels that one frame may have for this display."""
+    if getattr(dev, "usb", True):
+        return FRAME_PIXELS
+    return J1_PIXELS if dev.flags & mh.FLAG_XTAL else J1_PIXELS_NO_CRYSTAL
+
+
+def split_rect(x, y, w, h, pixels=FRAME_PIXELS):
+    """The rectangle as blocks of rows that have at most so many pixels."""
+    rows = max(1, pixels // w)
     return [(x, y0, w, min(rows, y + h - y0)) for y0 in range(y, y + h, rows)]
 
 
@@ -326,7 +346,8 @@ def send_rects(dev, frame, rects, between=None, worker=None):
     encodes the next blocks while one is on its way. An error in it comes
     out here, when it is the turn of its block."""
     encode = functools.partial(encode_block, frame, use_pal=getattr(dev, "pal", False))
-    blocks = [block for rect in rects for block in split_rect(*rect)]
+    pixels = frame_pixels(dev)
+    blocks = [block for rect in rects for block in split_rect(*rect, pixels)]
     # for a single block the way to the other thread and back is a waste
     encoded = worker.map(encode, blocks) if worker and len(blocks) > 1 else map(encode, blocks)
     sent = 0
@@ -801,9 +822,8 @@ def show_screen(args, cal, connected, should_stop, stats=None):
 def cmd_run(args, should_stop=lambda: False):
     """Whatever happens to the display, its cable or the X server, this
     starts over until everything works again. It ends when should_stop()
-    says so, after what is under way: about 1 s for a piece of a picture
-    over J1, 5 s if the display takes no data, 10 s if its firmware does
-    not start."""
+    says so, after what is under way: about 0.6 s for a piece of a picture,
+    5 s if the display takes no data, 10 s if its firmware does not start."""
     cal, calibrated = Calibration.load(args.calibration)
     if not calibrated:
         log("no calibration in %s, using a guess (run 'calibrate')" % args.calibration)

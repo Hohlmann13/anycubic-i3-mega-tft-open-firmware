@@ -122,6 +122,9 @@ class Mel007:
     def __init__(self, port, baud=1000000, timeout=3.0, ser=None):
         self.flags = 0                  # of the last PING
         self.pal = self.tone = self.hang = False    # FLAG_PAL, FLAG_TONE, FLAG_HANG
+        # FLAG_USB. False means J1, where nothing stops the host while the
+        # receive buffer of the display is full.
+        self.usb = True
         if ser is not None:             # an open port or a simulator
             self.ser = ser
             return
@@ -198,6 +201,7 @@ class Mel007:
         if not rest:
             raise Mel007Error("bad answer to PING")
         self.flags = flags = data[-1]
+        self.usb = bool(flags & FLAG_USB)
         known = 0 if flags & FLAG_BOOTLOADER else flags
         self.pal = bool(known & FLAG_PAL)
         self.tone = bool(known & FLAG_TONE)

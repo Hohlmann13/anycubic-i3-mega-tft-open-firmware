@@ -65,17 +65,15 @@ def pressed_button(page):
     return page
 
 
-def encoded(page, use_pal):
-    return [ms.encode_block(page, block, use_pal)
-            for block in ms.split_rect(0, 0, ms.WIDTH, ms.HEIGHT)]
-
-
 def bench(dev, quick=False):
     """Measures everything with an open display; {key: result of measure()}."""
     def send(blocks):
         for cmd, payload in blocks:
             dev.request(cmd, payload)
         return sum(len(payload) for _, payload in blocks)
+
+    def encoded(page, use_pal):
+        return [ms.encode_block(page, block, use_pal) for block in blocks]
 
     def new_bridge(ahead):
         """Compares, encodes, sends and asks for touches, like the service."""
@@ -88,6 +86,7 @@ def bench(dev, quick=False):
         bridge.update()
         return bridge.stats.bytes - before
 
+    blocks = ms.split_rect(0, 0, ms.WIDTH, ms.HEIGHT, ms.frame_pixels(dev))
     pages = [testpics.page(n) for n in range(4)]
     labels = [testpics.label_change(pages[0], n) for n in range(4)]
     rounds = 1 if quick else 2

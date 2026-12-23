@@ -129,6 +129,13 @@ sudo reboot
 Afterwards `ls -l /dev/serial0` must point to `ttyAMA0`. Then
 `./pi/install_mel007.sh /dev/serial0`.
 
+J1 has no flow control: what arrives while the display draws a large area has
+to fit into its buffer of 1 KB. So the bridge sends pictures in smaller pieces
+there, of at most 13,000 pixels. That is safe with every firmware since 0.3.2
+and costs about 5 ms for a page (both simulated). The bridge takes the link for
+J1 if no USB host has set up the display (PING says so), so do not connect J5 to
+a computer at the same time.
+
 With "bootloader first" the bootloader listens on J1 for 300 ms after
 power-on. If a stray byte arrives then, it stays in the bootloader; the
 bridge notices and starts the firmware.
@@ -335,8 +342,8 @@ below are for the folder of this repository.
 * Compares it with what the display shows, in 16-row stripes, and merges
   neighbouring areas. Each area goes out as BLIT_PAL (as BLIT_RLE to
   firmware before 0.3.3), or as plain BLIT where that is not longer; frames
-  up to 64 KB. While one frame is on its way, a second thread encodes the next
-  ones (`--one-thread` turns that off).
+  up to 64 KB, over J1 up to 26 KB. While one frame is on its way, a second
+  thread encodes the next ones (`--one-thread` turns that off).
 * At most 20 updates per second (`--fps`); touch is also polled between
   the pieces of a large update.
 * Touch: a press counts after 2 readings in a row, a release after 2
@@ -360,4 +367,5 @@ XWD variants, encodings, area detection, touch filter, calibration and the
 update through the bootloader; `test_reconnect.py` covers what happens when
 the display hangs, restarts or is unplugged and when the X server goes away;
 `test_encoding.py` compares the bytes on the wire with those of simple
-encoders; `test_bench.py` covers the benchmark.
+encoders; `test_bench.py` covers the benchmark; `test_j1.py` sends pictures over
+J1 to the real firmware in the [chip simulator](../tools/chipsim/README.md).
