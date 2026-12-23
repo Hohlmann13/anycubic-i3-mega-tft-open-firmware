@@ -101,8 +101,9 @@ same frame again does not help. So over J1
 PING flags: bit 0 = crystal running, bit 1 = receive buffer overflowed,
 bit 2 = the bootloader is answering, bit 3 = a USB host has configured the
 device, bit 4 = bootloader in rescue mode (finger at power-on), bit 5 =
-the firmware knows BLIT_PAL, bit 6 = BEEP plays in the background (firmware
-0.5.0 and later).
+the firmware knows BLIT_PAL, bit 6 = BEEP plays in the background, bit 7 =
+the firmware has restarted after a hang ([watchdog](#watchdog)). Firmware 0.5.0
+and later has bits 6 and 7.
 
 BLIT_PAL codes, written one after the other until the payload ends; they
 must produce exactly w·h pixels:
@@ -162,6 +163,30 @@ reference decoder.
   USB the serial port disappears briefly and comes back; the host must
   reopen it.
 
+## Watchdog
+
+From version 0.5.0 on, the firmware starts again by itself when it hangs
+(simulated, not tried on a display yet). The chip's watchdog has its own
+oscillator for that. It is not accurate: the restart comes 6.6 s after the
+firmware got stuck, but anything from 4.4 to 13.1 s is possible. The start
+takes 0.6 s more.
+
+* For the host this looks like a display that was unplugged for a moment. Over
+  USB the serial port disappears and comes back, over J1 there is just no
+  answer. The frame and the picture are lost; the start screen says
+  `RESTARTED BY WATCHDOG`. A tone may go on until then.
+* Normally an interrupt of the watchdog starts the firmware again directly. If
+  that does not get through, for example because the stack has overflowed, the
+  watchdog resets the chip 0.1 s later. If CONFIG0.CBS = 0, the bootloader then
+  runs first, [as at power-on](#bootloader-ldrom), and **a finger on the screen
+  keeps it in rescue mode**. So take the finger off a screen that hangs. RUN or
+  a power cycle leaves the rescue mode.
+* The first PING afterwards is answered with flag bit 7, the next one without.
+* A slow host does not trigger it: a frame may take any time, as long as no
+  pause between two bytes is longer than 100 ms.
+* The bootloaders run without it.
+* If the oscillator does not start, the firmware works without a watchdog.
+
 ## Bootloader (LDROM)
 
 Lives in the 4 KB LDROM and can only rewrite the APROM (the firmware),
@@ -184,7 +209,8 @@ the firmware answers.
 
 When the bootloader runs:
 
-* At every power-on, if CONFIG0.CBS = 0 ([jailbreak.md](jailbreak.md#7-bootloader-first-config0cbs)):
+* At every power-on and after a reset by the [watchdog](#watchdog), if
+  CONFIG0.CBS = 0 ([jailbreak.md](jailbreak.md#7-bootloader-first-config0cbs)):
   * **finger on the screen:** beeps and stays in rescue mode without a
     time limit (PING bit 4), reachable over USB and J1;
   * **no valid firmware in the APROM** (for example power lost during an

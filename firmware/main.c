@@ -90,6 +90,110 @@ static void delay_us(uint32_t us)
         n += cycles_since(&last);
 }
 
+/* ---- watchdog ----
+ * If the main program gets no further, the chip restarts by itself. The
+ * watchdog counts the clocks of its own 10 kHz oscillator, so it does not
+ * need the crystal. That oscillator may be off by up to 50 %: the time-out of
+ * 2^16 clocks is 6.6 s, but anything from 4.4 to 13.1 s is possible. Nothing
+ * the firmware does takes that long.
+ *
+ * At the time-out comes an interrupt, which starts the firmware again. The
+ * chip can make it the NMI, and that gets through where others do not: when
+ * the interrupts are off, inside another handler, and after a HardFault. If
+ * even this does not work, the watchdog resets the chip 1024 clocks later.
+ * That is only the last resort, because then CONFIG0.CBS decides what starts,
+ * like at power-on: a bootloader that comes first would take a finger on the
+ * hanging screen for a call for help and stay ("rescue" in boot.c). */
+
+#define WDT_ON      (WTCR_WTE | WTCR_WTIE | WTCR_WTRE | WTCR_2POW16)
+#define WDT_FEED_MS 100
+
+static uint8_t watchdog_on;
+static uint8_t after_hang;              /* until a PING has reported it */
+static uint32_t watchdog_fed;
+
+void WDT_IRQHandler(void)
+{
+    HANG_MARK_ADDR = HANG_MARK;
+    reboot_to(0);
+}
+
+void NMI_Handler(void) __attribute__((alias("WDT_IRQHandler")));
+
+/* Another write between the three of reg_unlock(), for example that of an
+ * interrupt, would void them. */
+static void unlock_quietly(void)
+{
+    __asm__ volatile ("cpsid i" ::: "memory");
+    reg_unlock();
+    __asm__ volatile ("cpsie i" ::: "memory");
+}
+
+static void watchdog_write(uint32_t wtcr)
+{
+    unlock_quietly();
+    WDT_WTCR = wtcr;
+    reg_lock();
+}
+
+/* Last step of the start. Without its oscillator there is no watchdog. */
+static void watchdog_start(void)
+{
+    uint32_t t = ms_ticks;
+
+    unlock_quietly();
+    CLK_PWRCON |= PWRCON_OSC10K_EN;
+    CLK_CLKSEL1 |= CLKSEL1_WDT_10K;
+    CLK_APBCLK |= APBCLK_WDT_EN;
+    reg_lock();
+    while (!(CLK_CLKSTATUS & CLKSTATUS_OSC10K_STB))
+        if ((uint32_t)(ms_ticks - t) > 100)
+            return;
+    unlock_quietly();
+    WDT_WTCR = WDT_ON | WTCR_WTR | WTCR_WTIF | WTCR_WTRF;
+    /* For the manual of this chip the number of the interrupt is all there is
+     * in NMI_SEL. Nuvoton's header for the whole family also has a bit in there
+     * that turns the NMI on, and it is write-protected. Which one is right is
+     * not known, and a chip without that bit should ignore it. */
+    INT_NMI_SEL = NMI_SEL_EN | WDT_IRQ;
+    reg_lock();
+    watchdog_fed = ms_ticks;
+    watchdog_on = 1;
+    NVIC_ISER = 1u << WDT_IRQ;
+}
+
+/* Only the main program may call this, never an interrupt: those often go on
+ * while the main program hangs. */
+static void watchdog_feed(void)
+{
+    uint32_t now = ms_ticks;
+
+    if (watchdog_on && (uint32_t)(now - watchdog_fed) >= WDT_FEED_MS) {
+        watchdog_fed = now;
+        watchdog_write(WDT_ON | WTCR_WTR);
+    }
+}
+
+/* The reset into the bootloader stops the watchdog, too. But it must not cut
+ * off an update, so better make sure. */
+static void watchdog_stop(void)
+{
+    if (watchdog_on)
+        watchdog_write(0);
+    watchdog_on = 0;
+}
+
+/* The interrupt leaves the mark, the reset the bit. */
+static int restarted_after_hang(void)
+{
+    int mark = HANG_MARK_ADDR == HANG_MARK;
+    uint32_t source = GCR_RSTSRC;
+
+    HANG_MARK_ADDR = 0;
+    GCR_RSTSRC = RSTSRC_WDT;
+    return mark || (source & RSTSRC_WDT);
+}
+
 /* ---- receive ring, filled by UART1 on J1 (PB4 RX, PB5 TX) and USB ----
  * Both interrupts have the same priority, so they never interleave a
  * byte. A host should use one of the two links at a time; the answer goes
@@ -186,7 +290,12 @@ static int rx_avail(void)
  * So while a packet waits, there are never fewer than 511 bytes in the ring:
  * the main loop does not have to look for it, not even at the end of a frame.
  * Bytes from the UART only add to them. A bus reset or a new configuration
- * drops the packet and arms the endpoint again (data_reset() in usb_cdc.c). */
+ * drops the packet and arms the endpoint again (data_reset() in usb_cdc.c).
+ *
+ * A slow host can take minutes for a frame, so the watchdog has to be fed
+ * here. But only for a byte that really came: waiting is no progress. A frame
+ * that never gets here is one whose bytes come faster than the firmware takes
+ * them, and is over in less than a second. */
 static __attribute__((noinline)) int rx_get_slow(void)
 {
     uint32_t t = ms_ticks;
@@ -196,6 +305,7 @@ static __attribute__((noinline)) int rx_get_slow(void)
     while (rx_head == rx_tail)
         if ((uint32_t)(ms_ticks - t) > FRAME_TIMEOUT)
             return -1;
+    watchdog_feed();
     uint8_t b = rx_buf[rx_tail];
     rx_tail = (rx_tail + 1) & (RX_SIZE - 1);
     return b;
@@ -451,6 +561,8 @@ static void start_screen(void)
                                 : "J5: USB OFF (NEEDS XTAL)",
                2, C_WHITE, C_BLACK);
     panel_text(12, 180, "TOUCH: PRESS TO DRAW", 2, C_WHITE, C_BLACK);
+    if (after_hang)
+        panel_text(12, 250, "RESTARTED BY WATCHDOG", 2, C_YELLOW, C_BLACK);
     /* colour strip and corner markers to check orientation */
     static const uint16_t bars[8] = {
         0xFFFF, 0xFFE0, 0x07FF, 0x07E0, 0xF81F, 0xF800, 0x001F, 0x0000,
@@ -701,10 +813,13 @@ static void handle_frame(void)
             r[i] = v[i];
         r[sizeof(v) - 1] = 0;
         /* bit 0 crystal, 1 receive overflow, 3 configured by a USB host,
-         * 5 knows BLIT_PAL, 6 BEEP plays in the background */
+         * 5 knows BLIT_PAL, 6 BEEP plays in the background, 7 restarted by the
+         * watchdog */
         r[sizeof(v)] = (xtal_ok ? 1 : 0) | (rx_overflow ? 2 : 0)
-                       | (usb_ready() ? 8 : 0) | 0x20 | 0x40;
+                       | (usb_ready() ? 8 : 0) | 0x20 | 0x40
+                       | (after_hang ? 0x80 : 0);
         rx_overflow = 0;
+        after_hang = 0;
         reply(cmd, ST_OK, r, sizeof(r));
         break;
     }
@@ -776,6 +891,7 @@ static void handle_frame(void)
         reply(cmd, ST_OK, 0, 0);
         while (!(UA1_FSR & FSR_TE_FLAG))
             ;
+        watchdog_stop();
         BOOT_MAGIC_ADDR = BOOT_MAGIC_STAY;
         /* An interrupt between the three writes that unlock FMC_ISPCON would
          * void them: the chip would come back with this firmware. */
@@ -792,6 +908,7 @@ int main(void)
 {
     int host_seen = 0;
 
+    after_hang = restarted_after_hang();
     clock_init();
     systick_start();
     panel_gpio_init();
@@ -807,8 +924,10 @@ int main(void)
     panel_init(MADCTL_DEFAULT);
     start_screen();
     beep(60, 2700);
+    watchdog_start();
 
     for (;;) {
+        watchdog_feed();
         if (rx_avail()) {
             int b = rx_get();
             if (b == SYNC_HOST) {
