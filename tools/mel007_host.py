@@ -75,9 +75,36 @@ def _crc_table():
 
 
 CRC_TABLE = _crc_table()
+CRC_PERIOD = 127
+# From here on _fold() is faster (from about 350 bytes on a PC). The frames of
+# an update are shorter: it does not need numpy, not even a working one.
+CRC_FOLD = 512
+
+
+def _fold(data, crc):
+    """127 bytes with the same CRC, from the start value 0, as the longer data
+    from the start value crc.
+
+    x has the order 127 modulo the polynomial x^8 + x^2 + x + 1. So a byte
+    changes the CRC in the same way as one 127 places further, and bytes
+    with this distance can be XORed. Zeros in front change nothing, and
+    the start value acts like an XOR with the first byte."""
+    import numpy as np
+    data = np.frombuffer(data, np.uint8)
+    rest = len(data) % CRC_PERIOD       # in front of the full rows
+    folded = np.bitwise_xor.reduce(data[rest:].reshape(-1, CRC_PERIOD), axis=0)
+    folded[CRC_PERIOD - rest:] ^= data[:rest]
+    folded[-rest % CRC_PERIOD] ^= crc
+    return folded.tobytes()
 
 
 def crc8(data, crc=0):
+    data = bytes(data)                  # also of an array with larger items
+    if len(data) >= CRC_FOLD:
+        try:
+            data, crc = _fold(data, crc), 0
+        except ImportError:             # no numpy: the same, only slower
+            pass
     for b in data:
         crc = CRC_TABLE[crc ^ b]
     return crc
@@ -372,6 +399,7 @@ def demo(d):
     d.text(10, 8, "MEL007 HOST TEST", 3, 0xFFFF, rgb565(0, 0, 160))
     w, h = 240, 120
     pix = gradient(w, h)
+    crc8(pix)                               # loads numpy, which takes a while
     t = time.time()
     d.blit(10, 60, w, h, pix)
     t_blit = time.time() - t
