@@ -130,7 +130,29 @@ on port B (PA12 drives the buzzer):
 | RST | not controllable from the MCU (pulsing PB8 changes nothing) | – |
 
 One pixel costs three port writes: port A with the data, port B with WR
-low, port B with WR high. A full-screen fill takes about 44 ms.
+low, port B with WR high. In a run of one colour the data stay, and only WR
+moves.
+
+| | Firmware 0.3 to 0.4.x | Firmware 0.5.0 |
+|---|---|---|
+| FILL of the whole screen | 43 to 44 ms, measured with 0.3 and 0.3.3 | 25 to 26 ms, simulated |
+| One pixel in a run of one colour, on average | 270 ns in FILL, 375 ns in BLIT_PAL (0.3.3 and later), simulated | 165 ns in both, simulated |
+| WR low, at least | 42 ns, calculated | 62 ns, calculated |
+| WR high, at least | 146 ns, calculated | 42 ns, calculated |
+| WR period, at least | 188 ns, calculated | 104 ns, calculated |
+
+"Calculated" are the CPU cycles between the port writes (20.8 ns each) as if the chip
+never had to wait for its memory and its ports. It does wait: with the wait states that fit
+the measured speed, 0.5.0 has WR low for at least 83 ns, high for 62 ns, and a period of
+146 ns. RS and CS are stable for at least 83 ns before WR falls and 62 ns after it rises, the
+data lines for at least 62 ns before it rises and 104 ns after (calculated, 0.5.0).
+
+The controller of the panel is unknown, so no data sheet tells its limits, and **nobody has
+seen yet whether it takes the pixels at the speed of 0.5.0**. `tests/test_firmware.py`
+checks the times in the [simulator](../tools/chipsim/README.md). `WR_HOLD` in
+[panel.h](../firmware/panel.h) makes WR low longer, but not WR high, and that is the time
+that has become shorter. How to make both longer:
+[a firmware with a slower bus](testing.md#a-firmware-with-a-slower-bus).
 
 Order on the flex cable as found with the pin tracer: PC7, PB15, (no
 hit), PC6, (several pads without a hit), PA15, PA14, PA13, PB12, PA11 …
@@ -156,6 +178,15 @@ PA12 drives Q1. PA12 has a pull-down (the base resistor). The bootloader
 toggles it in software, and so did the firmware up to 0.4.0. Since 0.5.0 the
 firmware connects it to PWM channel 0 while a tone plays; the rest of the time
 it is a GPIO that drives low.
+
+## Clocks
+
+* 48 MHz for the CPU and USB: the PLL with the 12 MHz crystal. Without the crystal the
+  chip runs from its internal 22 MHz RC oscillator, and only J1 works.
+* 10 kHz for the watchdog (firmware 0.5.0 and later): another RC oscillator inside the
+  chip, which goes on when the CPU and the crystal do not. It is inaccurate, between about
+  5 and 15 kHz. So the [restart after a hang](protocol.md#watchdog) comes after 4.4 to
+  13.1 s instead of 6.6 s.
 
 ## Other pins
 
