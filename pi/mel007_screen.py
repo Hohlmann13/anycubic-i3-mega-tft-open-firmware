@@ -8,6 +8,7 @@
 # picture with what the display shows, sends only the changed areas
 # (BLIT_PAL or BLIT_RLE, or BLIT where that is not longer) and turns touches
 # into mouse clicks. If anything fails, it starts over until it works again.
+# It also plays the tones that Klipper asks for (mel007_moonraker.py).
 #
 #   python3 mel007_screen.py run --port /dev/mel007
 #   python3 mel007_screen.py calibrate --port /dev/mel007
@@ -39,6 +40,7 @@ for _d in (HERE, os.path.join(HERE, "..", "tools")):
         sys.path.insert(0, _d)
         break
 import mel007_host as mh  # noqa: E402
+import mel007_moonraker as mm  # noqa: E402
 
 # what a request to the display can raise
 PORT_ERRORS = (mh.Mel007Error,) + mh.PORT_ERRORS
@@ -48,7 +50,8 @@ DEFAULT_CALIBRATION = os.path.expanduser("~/.config/mel007/calibration.json")
 
 
 def log(msg):
-    print(time.strftime("%H:%M:%S"), msg, flush=True)
+    # All at once: the thread for Moonraker writes lines, too
+    print("%s %s\n" % (time.strftime("%H:%M:%S"), msg), end="", flush=True)
 
 
 # ---- framebuffer of Xvfb (-fbdir): an XWD file, header big endian ----
@@ -653,7 +656,8 @@ class Stopped(Exception):
 class Bridge:
     def __init__(self, dev, source, touch_filter=None, pointer=None,
                  max_fps=20.0, band=16, touch_interval=0.02, rotate=0,
-                 should_stop=lambda: False, ahead=True, stats=None, debug=False):
+                 should_stop=lambda: False, ahead=True, stats=None, debug=False,
+                 tones=None):
         self.dev, self.source = dev, source
         self.rotate = rotate
         self.should_stop = should_stop
@@ -670,6 +674,7 @@ class Bridge:
         self.last_touch = 0.0
         self.stats = stats or Stats()
         self.debug = debug              # log every touch and every update
+        self.tones = tones or mm.Tones()        # these are silent
 
     def update(self):
         """Sends what changed since the last call; returns the rectangles."""
@@ -689,11 +694,19 @@ class Bridge:
         return rects
 
     def between_pieces(self):
-        """A large picture takes up to 5 s over J1. Touches do not wait for
-        its end, and neither does the end of the service."""
+        """A large picture takes up to 5 s over J1. Touches and tones do not
+        wait for its end, and neither does the end of the service."""
         if self.should_stop():
             raise Stopped
         self.poll_touch()
+        self.play()
+
+    def play(self):
+        """Starts the next tone if its time has come. The display plays it
+        in the background and answers at once."""
+        tone = self.tones.next()
+        if tone:
+            self.dev.beep(*tone)
 
     def poll_touch(self, force=False):
         if self.touch_filter is None:
@@ -715,6 +728,8 @@ class Bridge:
                 self.pointer.event(kind, *pos)
                 if kind == "up":
                     self.held = None
+            if kind == "down":
+                self.tones.click()
 
     def release(self):
         """Lets go of the mouse button if a touch is still going on. The
@@ -740,8 +755,10 @@ class Bridge:
             self.stats.tick(t)
             self.update()
             self.poll_touch(force=True)
+            self.play()
             while time.monotonic() - t < self.period:
                 self.poll_touch()
+                self.play()
                 time.sleep(0.005)
 
 
@@ -784,7 +801,7 @@ def memory_mb():
     return pages * os.sysconf("SC_PAGE_SIZE") / 2 ** 20
 
 
-def show_screen(args, cal, connected, should_stop, stats=None):
+def show_screen(args, cal, connected, should_stop, stats, tones):
     """Opens the display, the Xvfb file and the pointer and shows the X
     screen until something fails, Xvfb has a new file or should_stop() says
     so. Calls connected() when the display shows the first whole picture."""
@@ -792,13 +809,15 @@ def show_screen(args, cal, connected, should_stop, stats=None):
     dev = fb = pointer = bridge = None
     try:
         dev, name = open_display(args.port)
+        tones.reset(dev.tone)
         fb = XwdFramebuffer(fb_path)
         pointer = make_pointer(args.pointer, args.display)
         # wait_release: a finger that stays on the screen while the bridge
         # starts over must not click a second time
         bridge = Bridge(dev, fb, TouchFilter(cal, wait_release=True), pointer,
                         max_fps=args.fps, rotate=args.rotate, should_stop=should_stop,
-                        ahead=not args.one_thread, stats=stats, debug=args.debug)
+                        ahead=not args.one_thread, stats=stats, debug=args.debug,
+                        tones=tones)
         bridge.update()
         connected()
         log("display: %s on %s%s" % (name, args.port, "" if dev.pal else
@@ -808,12 +827,15 @@ def show_screen(args, cal, connected, should_stop, stats=None):
         if (fb.width, fb.height) != x_size(args.rotate):
             log("warning: rotation %d needs an X screen of %dx%d "
                 "(MEL007_SIZE in /etc/default/mel007)" % ((args.rotate,) + x_size(args.rotate)))
+        if not dev.tone and (args.moonraker or args.beep_touch):
+            log("no sounds: they need firmware 0.5.0 or later on the display")
         if args.pointer == "auto" and isinstance(pointer, XdotoolPointer):
             log("python3-xlib missing, using xdotool")
         bridge.loop(ended=fb.replaced)
         if not should_stop():
             log("Xvfb restarted, reopening")
     finally:
+        tones.reset(False)      # nobody can hear them until the next connection
         for obj in (bridge, pointer, fb, dev):
             if obj is not None:
                 obj.close()
@@ -829,14 +851,16 @@ def cmd_run(args, should_stop=lambda: False):
         log("no calibration in %s, using a guess (run 'calibrate')" % args.calibration)
     known = set()               # errors since the last time it worked
     stats = Stats(args.stats)
+    tones = mm.Tones(clicks=args.beep_touch, tunes=args.beep_print, log=log)
+    moonraker = mm.MoonrakerClient(args.moonraker, tones.event, log=log)
 
     def connected():
         known.clear()
         stats.begin()
 
-    while not should_stop():
+    def show():
         try:
-            show_screen(args, cal, connected, should_stop, stats)
+            show_screen(args, cal, connected, should_stop, stats, tones)
             stats.end()
         except Stopped:
             stats.end()
@@ -852,6 +876,13 @@ def cmd_run(args, should_stop=lambda: False):
             for _ in range(20):
                 if not should_stop():
                     time.sleep(0.1)
+
+    moonraker.start()           # one connection, whatever the display does
+    try:
+        while not should_stop():
+            show()
+    finally:
+        moonraker.stop()
 
 
 def run_service(args):
@@ -1013,6 +1044,13 @@ def make_parser():
                         "if nothing happened (default 60, 0 = never)")
     p.add_argument("--debug", action="store_true",
                    help="log every touch and the areas of every update")
+    sound = p.add_argument_group("sounds (firmware 0.5.0 or later)")
+    sound.add_argument("--moonraker", metavar="PATH", default=mm.DEFAULT_SOCKET,
+                       help="Unix socket of Moonraker, for M300 and --beep-print "
+                            "(default %(default)s; --moonraker= turns it off)")
+    sound.add_argument("--beep-touch", action="store_true", help="a short click on each touch")
+    sound.add_argument("--beep-print", action="store_true",
+                       help="a tune when a print is finished, and another one if it failed")
     bench = p.add_argument_group("only for bench")
     bench.add_argument("--quick", action="store_true",
                        help="fewer repetitions: about 15 s instead of up to a minute")

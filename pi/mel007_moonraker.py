@@ -16,6 +16,7 @@
     tone = tones.next()             # on each turn of the loop
     if tone:
         dev.beep(*tone)             # (ms, Hz); the display answers at once
+    tones.reset(False)              # when the connection to the display ends
 
     moonraker.stop()                # at the end
 """
@@ -329,9 +330,10 @@ class Tones:
         self._free_at = 0                   # when the last tone has ended
 
     def reset(self, on):
-        """A new connection to the display: tones from before would come too
-        late. on: the display plays in the background (FLAG_TONE); without
-        that every tone would hold up the picture, so there are none."""
+        """A new connection to the display, or the end of one (on=False): tones
+        from before would come too late. on: the display plays in the
+        background (FLAG_TONE); without that every tone would hold up the
+        picture, so there are none."""
         self._on = bool(on)
         self._queue.clear()
         self._free_at = 0

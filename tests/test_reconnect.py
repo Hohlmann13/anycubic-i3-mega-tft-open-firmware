@@ -686,12 +686,10 @@ class PortTest(LineTest):
         self.assertEqual(self.clock.wrong_by, 1e8)
 
 
-class ReconnectTest(LineTest):
-    """The whole service, cmd_run(), with a simulated X server. In most
-    tests something breaks after 3 s and works again after 18 s."""
+class ServiceTest(LineTest):
+    """The whole service, cmd_run(), with a simulated X server."""
 
     BREAK, REPAIR = 3, 18
-    HANG = "the display restarted by itself after a hang (watchdog)"
 
     def setUp(self):
         super().setUp()
@@ -762,7 +760,8 @@ class ReconnectTest(LineTest):
 
     def options(self, *more):
         return ["run", "--port", "/dev/mel007", "--fbdir", self.fbdir, "--fps", "5",
-                "--calibration", os.path.join(self.fbdir, "none.json"), *more]
+                "--calibration", os.path.join(self.fbdir, "none.json"),
+                "--moonraker=", *more]      # or it would look for a real one
 
     def run_bridge(self, seconds, *options):
         args = ms.make_parser().parse_args(self.options(*options))
@@ -770,12 +769,12 @@ class ReconnectTest(LineTest):
         ms.cmd_run(args, should_stop=lambda: self.clock.now >= end)
         self.assert_cleaned_up()
 
-    def run_until_sigterm(self, seconds):
+    def run_until_sigterm(self, seconds, *options):
         """Returns how long the program goes on after "systemctl stop"."""
         self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
         end = self.clock.now + seconds
         self.clock.after(seconds, lambda: signal.raise_signal(signal.SIGTERM))
-        self.assertEqual(ms.main(self.options()), 0)
+        self.assertEqual(ms.main(self.options(*options)), 0)
         self.assert_cleaned_up()
         return self.clock.now - end
 
@@ -783,7 +782,8 @@ class ReconnectTest(LineTest):
         """Nothing stays open or pressed."""
         self.assertFalse(any(p.is_open for p in self.line.ports))
         self.assertTrue(all(fb.f.closed for fb in self.framebuffers))
-        self.assertFalse([t for t in threading.enumerate() if "mel007" in t.name])
+        self.assertFalse([t for t in threading.enumerate()
+                          if "mel007" in t.name or t.name == "moonraker"])
         self.assertEqual(self.x.connections, [])
         self.assertFalse(self.x.pressed)
 
@@ -816,6 +816,28 @@ class ReconnectTest(LineTest):
         self.line.hang = False
         self.sim.power_on()
         self.line.plug()
+
+    def tap(self, when, seconds=0.2):
+        self.clock.after(when, lambda: setattr(self, "finger", (2000, 2000)))
+        self.clock.after(when + seconds, lambda: setattr(self, "finger", None))
+
+    def assert_clicks(self, n):
+        pos = ms.Calibration().apply(2000, 2000)
+        self.assertEqual(self.x.clicks, [("down",) + pos, ("up",) + pos] * n)
+
+    def statistics(self):
+        """The values of each "stats" line."""
+        lines = [line for line in self.logs if line.startswith("stats ")]
+        for line in lines:
+            self.assertIsNone(record.BRIDGE_ERROR.search(line))
+        return [{name: float(value) for name, value in
+                 (item.split("=") for item in line.split()[1:])} for line in lines]
+
+
+class ReconnectTest(ServiceTest):
+    """In most tests something breaks after 3 s and works again after 18 s."""
+
+    HANG = "the display restarted by itself after a hang (watchdog)"
 
     def test_broken_calibration_file(self):
         with open(os.path.join(self.fbdir, "none.json"), "w") as f:
@@ -972,14 +994,6 @@ class ReconnectTest(LineTest):
         self.clock.after(self.REPAIR, lambda: self.start_x(self.page(2)))
         self.assert_recovers("shorter than a header")
 
-    def tap(self, when, seconds=0.2):
-        self.clock.after(when, lambda: setattr(self, "finger", (2000, 2000)))
-        self.clock.after(when + seconds, lambda: setattr(self, "finger", None))
-
-    def assert_clicks(self, n):
-        pos = ms.Calibration().apply(2000, 2000)
-        self.assertEqual(self.x.clicks, [("down",) + pos, ("up",) + pos] * n)
-
     def test_x_server_killed(self):
         """kill -9 leaves the file, only the connection for the clicks is
         lost. The next touch notices that."""
@@ -1078,14 +1092,6 @@ class ReconnectTest(LineTest):
         self.assert_shown()
 
     # ---- statistics and debugging ----
-
-    def statistics(self):
-        """The values of each "stats" line."""
-        lines = [line for line in self.logs if line.startswith("stats ")]
-        for line in lines:
-            self.assertIsNone(record.BRIDGE_ERROR.search(line))
-        return [{name: float(value) for name, value in
-                 (item.split("=") for item in line.split()[1:])} for line in lines]
 
     def test_statistics(self):
         """A line every 6 s if anything happened, and one at the end."""
