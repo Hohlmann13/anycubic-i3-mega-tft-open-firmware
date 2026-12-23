@@ -560,6 +560,18 @@ class KlipperLogTest(RecordCase):
         self.assertResult(self.record(interval=100), 2, r"not measured +klippy\.log: 0 errors in "
                           r"\d+ new lines, some lines are gone")
 
+    def test_new_file_with_the_inode_of_the_old_one(self):
+        """Linux gives the number of a deleted file to the next new one."""
+        def replace():
+            self.pi.klippy("MCU 'mcu' shutdown: Timer too close\n")
+            self.pi.flush_klippy()
+            size = os.path.getsize(self.pi.klippy_log)
+            with open(self.pi.klippy_log, "w") as f:
+                f.write("a new file\n" * size)          # longer than the old one
+        self.at(1.24, replace)
+        self.assertResult(self.record(interval=100), 2, r"not measured +klippy\.log: 0 errors in "
+                          r"\d+ new lines, some lines are gone")
+
     def test_log_disappears(self):
         def remove():
             self.pi.flush_klippy()
