@@ -1150,7 +1150,8 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.calls, [self.ORDER, self.STOP, self.START])
 
     def test_sudo_fails(self):
-        for self.fails in (self.ORDER, self.STOP):
+        for step in (self.ORDER, self.STOP):
+            self.fails = step
             self.calls.clear()
             self.service.take_lock()
             self.assertFalse(self.service.stop())
