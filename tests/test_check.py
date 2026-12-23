@@ -738,6 +738,15 @@ class FlashTest(CheckTest):
                 self.assertEqual("SHA256 NOT COMPARED" in self.out, not compared)
                 self.assertEqual(", not compared" in self.text, not compared)
 
+    def test_sha256_from_windows(self):
+        path = self.file(NEW)
+        line = "%s *%s\r\n" % (check.Image(path).sha256, os.path.basename(path))
+        for encoding in "utf-16", "utf-8-sig":      # both with a byte order mark
+            with self.subTest(encoding), open(os.path.join(self.folder, "SHA256SUMS"), "wb") as f:
+                f.write(line.encode(encoding))
+                f.flush()
+                self.assertTrue(check.Image(path).compared)
+
     def test_only_y_writes(self):
         for answer in ("", "n", "no"):
             self.assertEqual(self.check("--flash", self.file(NEW), "--steps", "link",

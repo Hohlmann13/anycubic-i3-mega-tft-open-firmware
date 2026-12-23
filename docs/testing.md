@@ -111,7 +111,8 @@ images:
 sha256sum *.bin > SHA256SUMS
 ```
 
-Without it the program says `SHA256 NOT COMPARED`. Then compare the number yourself.
+(On Windows in Git Bash; PowerShell usually does not have this command.) Without the
+file the program says `SHA256 NOT COMPARED`. Then compare the number yourself.
 
 The test image must not stay on the display, so a check that ends with it counts as
 failed. After `--flash mel007_hangtest.bin --steps watchdog` write `mel007.bin` again.

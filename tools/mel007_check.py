@@ -239,10 +239,13 @@ class Image:
         whether this firmware is in the one next to it."""
         folder, name = os.path.split(self.path)
         try:
-            with open(os.path.join(folder, "SHA256SUMS"), encoding="utf-8", errors="replace") as f:
-                lines = [line.split(maxsplit=1) for line in f]
+            with open(os.path.join(folder, "SHA256SUMS"), "rb") as f:
+                text = f.read()
         except OSError:
             return False
+        # PowerShell writes UTF-16 with ">", and other programs of Windows a mark before UTF-8.
+        text = text.decode("utf-16" if text[:2] == b"\xff\xfe" else "utf-8-sig", "replace")
+        lines = [line.split(maxsplit=1) for line in text.splitlines()]
         sums = {line[1].strip().lstrip("*"): line[0].lower() for line in lines if len(line) == 2}
         if self.sha256 in sums.values():        # the file may have another name now
             return True
