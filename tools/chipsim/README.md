@@ -14,7 +14,9 @@ hardware**, neither in documents nor in commit messages or release notes.
 Needs Python 3 with numpy and pyserial, and a C# compiler: every Windows has
 one, elsewhere the [.NET SDK](https://dotnet.microsoft.com/) 8 or newer. The
 simulator is built on first use into `tools/chipsim/build/`, and again when
-its source has changed. That folder can be deleted at any time.
+its source has changed (on Windows, if that path is too long for the compiler,
+into `mel007-chipsim` in the folder for temporary files). That folder can be
+deleted at any time.
 
 ```
 python tools/chipsim/chipsim.py bench                 # speed of firmware/build/mel007.bin

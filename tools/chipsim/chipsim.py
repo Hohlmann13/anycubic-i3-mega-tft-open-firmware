@@ -37,6 +37,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 IMAGE = os.path.join(ROOT, "firmware", "build", "mel007.bin")
 BUILD = os.path.join(HERE, "build")
+if os.name == "nt" and len(BUILD) > 180:    # csc.exe cannot write to paths over 260 characters
+    BUILD = os.path.join(tempfile.gettempdir(), "mel007-chipsim")
 CSC = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"),
                    "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe")
 MAX_PARALLEL = 4
