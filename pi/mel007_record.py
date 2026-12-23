@@ -49,6 +49,9 @@ TICKS = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 # worse. The bridge ends each of its error lines with "retrying every 2 s".
 BRIDGE_ERROR = re.compile(r"retrying every|Traceback \(most recent|(?:Error|Exception)\b"
                           r"|after a hang")
+# Only the sounds are missing then, and Moonraker restarts with every update of
+# itself: that is no error of the bridge, whatever the reason in the line is.
+NO_MOONRAKER = "no connection to Moonraker at "
 
 # Errors in klippy.log (texts from Klipper 0.11 to 0.13 and its master branch).
 # Every shutdown writes "Transition to shutdown state"; the line with the
@@ -405,7 +408,8 @@ class Journal:
         for entry in entries or []:
             self.total += 1
             text = self.text(entry)
-            if int(entry.get("PRIORITY", 6)) <= 4 or BRIDGE_ERROR.search(text):
+            if int(entry.get("PRIORITY", 6)) <= 4 or (
+                    BRIDGE_ERROR.search(text) and not text.startswith(NO_MOONRAKER)):
                 self.errors.add(int(entry["__MONOTONIC_TIMESTAMP"]) / 1e6 - self.start, text)
 
 

@@ -358,7 +358,8 @@ class UninstallTest(ScriptTest):
             "sudo udevadm trigger --subsystem-match=tty",
             "sudo systemctl restart KlipperScreen.service"])
         for left in ("sudo rm /etc/default/mel007", "~/.config/mel007", "apt-get remove xvfb",
-                     "gpasswd -d pi dialout", "[update_manager mel007-screen]"):
+                     "gpasswd -d pi dialout", "[update_manager mel007-screen]",
+                     "[include mel007_macros.cfg]"):
             self.assertIn(left, out)
         self.uninstall(FAILS="systemctl *mel007*")      # again: systemd knows no such units
 

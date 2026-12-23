@@ -8,6 +8,7 @@
 #   python tools/mel007_host.py PORT ping
 #   python tools/mel007_host.py PORT demo
 #   python tools/mel007_host.py PORT touch
+#   python tools/mel007_host.py PORT beep [HZ [MS]]
 #   python tools/mel007_host.py PORT flash firmware/build/mel007.bin
 #   python tools/mel007_host.py PORT rescue firmware/build/mel007.bin
 #
@@ -122,6 +123,9 @@ class Mel007:
     def __init__(self, port, baud=1000000, timeout=3.0, ser=None):
         self.flags = 0                  # of the last PING
         self.pal = self.tone = self.hang = False    # FLAG_PAL, FLAG_TONE, FLAG_HANG
+        # FLAG_USB. False means J1, where nothing stops the host while the
+        # receive buffer of the display is full.
+        self.usb = True
         if ser is not None:             # an open port or a simulator
             self.ser = ser
             return
@@ -198,6 +202,7 @@ class Mel007:
         if not rest:
             raise Mel007Error("bad answer to PING")
         self.flags = flags = data[-1]
+        self.usb = bool(flags & FLAG_USB)
         known = 0 if flags & FLAG_BOOTLOADER else flags
         self.pal = bool(known & FLAG_PAL)
         self.tone = bool(known & FLAG_TONE)
@@ -445,7 +450,8 @@ def main():
                     print("pressed a=%4d b=%4d" % (a, b))
                 time.sleep(0.05)
         elif cmd == "beep":
-            d.beep(200, 2700)
+            hz = int(sys.argv[3]) if len(sys.argv) > 3 else 2700
+            d.beep(int(sys.argv[4]) if len(sys.argv) > 4 else 200, hz)
         elif cmd == "bootloader":
             print(d.enter_bootloader())
         elif cmd == "run":

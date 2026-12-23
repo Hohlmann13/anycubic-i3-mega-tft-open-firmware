@@ -143,7 +143,7 @@ class AheadTest(unittest.TestCase):
     """The second thread of the bridge. A page has five blocks."""
 
     def setUp(self):
-        self.sim = Mel007Sim(pal=True)
+        self.sim = Mel007Sim(pal=True, usb=True)
         self.device = mh.Mel007(None, ser=self.sim)
         self.device.ping_raw()
         self.source = ms.ArraySource(testpics.page(0))

@@ -6,4 +6,10 @@ numpy==2.2.4
 pyserial==3.5
 python-xlib==0.33
 six==1.17.0             # for python-xlib
+# For the macro in pi/mel007_macros.cfg. Klipper runs it with the versions that its
+# scripts/klippy-requirements.txt pins, not with those of Debian, and they differ:
+# the text "1e999" is an error for the filter "int" there, which would stop the
+# print, but not for the one of Jinja2 3.1.6.
+jinja2==2.11.3
+markupsafe==1.1.1       # for jinja2
 ruff==0.17.8            # python -m ruff check
