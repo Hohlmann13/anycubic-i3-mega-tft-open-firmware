@@ -2,9 +2,10 @@
  *
  * Turns the board into a simple graphics terminal: a host sends framed
  * commands over UART1 (J1, 1 Mbaud 8N1) or USB (J5, CDC serial port) to
- * fill rectangles, blit pixels, draw text and read the resistive touch. Until the first valid frame
- * arrives, the firmware shows a start screen and paints touch points.
- * The protocol is described in docs/protocol.md.
+ * fill rectangles, blit pixels, draw text, read the resistive touch and
+ * play tones. Until a host sends the first byte A5, the firmware shows a
+ * start screen and paints touch points. A watchdog starts it again when it
+ * hangs. The protocol is described in docs/protocol.md.
  *
  * This file may be distributed under the terms of the GNU GPLv3 license.
  */

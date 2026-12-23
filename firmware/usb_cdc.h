@@ -4,7 +4,8 @@
  * Written from the NUC100 TRM V2.02 (chapter 5.4); the overall structure
  * follows the usual layout of Nuvoton's USBD sample drivers. Tested on
  * hardware: Windows and Linux bind it without a driver, firmware 0.3 took
- * about 173 KB/s.
+ * about 173 KB/s from a PC and 0.3.3 about 109 KB/s from a Raspberry Pi 3.
+ * How fast it is since 0.5.0 is only simulated yet, see docs/protocol.md.
  *
  * Interrupt use: call usb_poll() from USBD_IRQHandler. Polled use (the
  * bootloader): define USB_POLLED and call usb_poll() in the main loop.
