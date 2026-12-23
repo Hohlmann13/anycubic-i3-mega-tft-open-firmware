@@ -177,7 +177,8 @@ class SystemUnit : RegisterUnit
          * is an error anyway. */
         Define(0x00, 0x10012008, 0);                    // PDID of the NUC120LC1BN
         Define(ResetControl1, 0, 0, ~0u);
-        Define(ResetControl2, 0, 1u << 28 | 1u << 27 | 1u << 17);       // ADC, USB, UART1
+        Define(ResetControl2, 0,
+               1u << 28 | 1u << 27 | 1u << 20 | 1u << 17);      // ADC, USB, PWM, UART1
         Define(0x18, 0x80, 0, ~0u);                     // BODCR
         Define(0x24, 0, 0, ~0u);                        // PORCR
         foreach (uint offset in PinFunctions)
@@ -302,6 +303,17 @@ class SystemUnit : RegisterUnit
         get { return Source("USB", 1, PllRuns, PllClock) / ((Read(Divider) >> 4 & 15) + 1); }
     }
 
+    /* Of the PWM channels 0 and 1. Its list is another one: 2 is the CPU clock. */
+    public double PwmClock
+    {
+        get {
+            uint selection = Read(Select1) >> 28 & 3;
+            return selection == 2 ? CpuClock()
+                   : selection == 3 ? Source("the PWM", selection, InternalRuns, InternalClock)
+                   : Source("the PWM", selection, selection == 0 && CrystalRuns, CrystalClock);
+        }
+    }
+
     public bool ClockOn(int bit)
     {
         return (Read(ApbClock) >> bit & 1) != 0;
@@ -344,7 +356,8 @@ class SystemUnit : RegisterUnit
     {
         switch (offset) {
         case ResetControl2:
-            foreach (Peripheral unit in new Peripheral[] { Chip.Adc, Chip.Uart, Chip.Usb })
+            foreach (Peripheral unit in new Peripheral[] { Chip.Adc, Chip.Uart, Chip.Usb,
+                                                           Chip.Pwm })
                 if (InReset(unit.Bit))
                     unit.Reset();
             break;
@@ -616,6 +629,154 @@ class AdcUnit : Peripheral
             channels = value;
             break;
         case Status: status &= ~(value & Finished); break;
+        default: throw Unknown(offset);
+        }
+    }
+}
+
+/* Channel 0 of the PWM, whose output is PA12, in auto-reload mode. A period is
+ * CNR + 1 clocks long, and the output is high for the last CMR + 1 of them.
+ * Where the manual does not say what the chip does, the run ends. */
+class PwmUnit : Peripheral
+{
+    const uint Prescaler = 0x00, Divider = 0x04, Control = 0x08, Period = 0x0C, Compare = 0x10,
+               CaptureEnable = 0x78, OutputEnable = 0x7C;
+    const uint Enable = 1, AutoReload = 1u << 3;
+    static readonly int[] Dividers = { 2, 4, 8, 16, 1 };
+
+    readonly Timer edge;                // runs while the counter does
+    uint prescaler, divider, control, period, compare, outputEnable;
+    uint highClocks;                    // at the end of the running period
+    bool level, interrupted;
+
+    public PwmUnit(Chip chip) : base(chip, "the PWM", 0x40040000, 20)
+    {
+        edge = chip.NewTimer(Edge, true);
+    }
+
+    public override void Reset()
+    {
+        edge.Due = Timer.Off;
+        prescaler = divider = control = period = compare = outputEnable = 0;
+        interrupted = false;
+        SetLevel(true);
+    }
+
+    /* What PA12 gets while it belongs to the PWM. The figures of the manual
+     * show it high before the start and while the counter is held. After a stop
+     * in the middle of a period the channel keeps its level here; the manual
+     * does not say what the chip does. */
+    public bool Output
+    {
+        get { return level && outputEnable != 0; }
+    }
+
+    void SetLevel(bool value)
+    {
+        level = value;
+        Chip.Board.Buzzer.PinChanged();
+    }
+
+    long Cycles(uint clocks)
+    {
+        return Chip.Cycles(clocks * 1e6 * (prescaler + 1) * Dividers[divider] / Chip.Sys.PwmClock);
+    }
+
+    /* Takes over new values of CNR and CMR; with CNR = 0 the counter is held. */
+    void StartPeriod(long time)
+    {
+        if (period == 0)
+            return;
+        uint low = compare < period ? period - compare : 0;
+        highClocks = period + 1 - low;
+        SetLevel(low == 0);
+        Chip.Start(edge, time + Cycles(low == 0 ? highClocks : low));
+    }
+
+    void Edge(long due)
+    {
+        CheckRunning();                 // its clock may be switched off by now
+        if (level)
+            StartPeriod(due);
+        else {
+            SetLevel(true);
+            Chip.Start(edge, due + Cycles(highClocks));
+        }
+    }
+
+    void SetControl(uint value)
+    {
+        Refuse(Control, value & ~(Enable | AutoReload));
+        if (((control ^ value) & AutoReload) != 0)
+            period = compare = 0;       // the chip clears them when the mode changes
+        bool start = (value & ~control & Enable) != 0;
+        control = value;
+        if ((value & Enable) == 0) {
+            interrupted |= edge.Due != Timer.Off;
+            edge.Due = Timer.Off;
+        }
+        if (!start)
+            return;
+        if ((value & AutoReload) == 0)
+            throw new ModelError(Name + ": the one-shot mode is not modelled");
+        if (interrupted)
+            throw new ModelError(Name + " starts again without a reset after it was stopped in"
+                                 + " a period: where it goes on is not documented");
+        if (prescaler != 0)             // 0 stops its clock
+            StartPeriod(Chip.Now);
+    }
+
+    void CheckStopped()
+    {
+        if ((control & Enable) != 0)
+            throw new ModelError(Name + " gets another clock while it is enabled");
+    }
+
+    public override uint Read(uint offset)
+    {
+        switch (offset) {
+        case Prescaler: return prescaler;
+        case Divider: return divider;
+        case Control: return control;
+        case Period: return period;
+        case Compare: return compare;
+        case CaptureEnable: return 0;
+        case OutputEnable: return outputEnable;
+        default: throw Unknown(offset);
+        }
+    }
+
+    public override void Write(uint offset, uint value)
+    {
+        switch (offset) {
+        case Prescaler:
+            Refuse(offset, value & ~0xFFu);     // dead zones, channels 2 and 3
+            CheckStopped();
+            prescaler = value;
+            break;
+        case Divider:
+            Refuse(offset, value < Dividers.Length ? 0 : value);
+            CheckStopped();
+            divider = value;
+            break;
+        case Control: SetControl(value); break;
+        case Period:
+            Refuse(offset, value & ~0xFFFFu);
+            if ((control & Enable) != 0 && edge.Due == Timer.Off)
+                throw new ModelError(Name + " gets its period after the start: whether it runs"
+                                     + " then is not documented");
+            period = value;
+            break;
+        case Compare:
+            Refuse(offset, value & ~0xFFFFu);
+            compare = value;
+            break;
+        case CaptureEnable: Refuse(offset, value); break;
+        case OutputEnable:
+            Refuse(offset, value & ~1u);
+            outputEnable = value;
+            Chip.Board.Buzzer.PinChanged();
+            break;
         default: throw Unknown(offset);
         }
     }

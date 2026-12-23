@@ -62,6 +62,17 @@ with random content, as after power-on, `stack_low` is the lowest stack
 pointer of the run, `blocked` is the longest time in which an interrupt had to
 wait, in cycles, and `ports` tells how the pins are set up at the end.
 
+`tones` lists what the buzzer plays, from the level at its pin: start, length,
+frequency and duty cycle, whether the program toggles the pin or the PWM does.
+`buzzer_edges` are the single edges, `buzzer_on` is the level at the end. Where
+the manual does not say what the PWM does (started again in the middle of a
+period, or started before it knows its period), the run ends with an error.
+
+The option `tick_after_read` is for changes of a register that the SysTick
+interrupt changes as well: it is the address of the register, and an additional
+interrupt comes right after each time it was read, before the program can write
+it back.
+
 For the panel bus the result has the shortest times in CPU cycles (48 MHz, so
 20.8 ns each), for commands and pixels separately and for each request: WR
 low, WR high, WR period, data lines stable before the rising edge (`setup`) and
@@ -127,9 +138,10 @@ model is up to that time too slow.
 * **The analog side of the touch foil**: settling, noise, pressure. The model
   has ideal voltages. It also does not check that the ADC gets the pause it
   needs between two conversions.
-* **How the buzzer sounds.** The result only has the edges on its pin.
+* **How the buzzer sounds.** The result only has the tones at its pin.
 * **Reading and programming the flash**, and with it the bootloader and
-  updates; watchdog, timers, PWM, power-down, code in the SRAM.
+  updates; watchdog, timers, power-down, code in the SRAM; of the PWM all but
+  channel 0 in auto-reload mode.
 * Tolerances: oscillators, temperature, supply voltage, start-up times.
 
 ## Files

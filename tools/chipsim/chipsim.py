@@ -248,6 +248,42 @@ class Answer:
         self.payload = frame[5:5 + (frame[3] | frame[4] << 8)] if frame else b""
 
 
+# When it starts (ms since power-on), its length, its frequency, and the part of
+# the time in which the pin is high
+Tone = collections.namedtuple("Tone", "start_ms ms hz duty")
+
+
+def tones_in(edges):
+    """The tones in the edges on the buzzer pin (ms). The first edge switches the
+    buzzer off, then each tone is a row of pulses that take about half of the
+    time. It ends with a pulse that is cut short, or where the next one comes
+    much later or earlier or is much longer: at a pause, or because another
+    tone replaces it. In that case one pulse may be counted to the wrong one of
+    the two, and if they are less than a fifth apart, they are taken for one."""
+    rows, high = [], 0                  # high: length of the first pulse of the row, 0: it is over
+    for up, down in zip(edges[1::2], edges[2::2]):
+        if high and 1 / 1.5 < (up - rows[-1][-1][0]) / (2 * high) < 1.5 and down - up < 1.5 * high:
+            rows[-1].append((up, down))
+            if down - up < high / 1.5:
+                high = 0
+        else:
+            rows.append([(up, down)])
+            high = down - up
+    return [tone_of(row) for row in rows]
+
+
+def tone_of(row):
+    start, last = row[0][0], row[-1]
+    if len(row) > 1:                    # the last pulse may be cut short
+        period = (last[0] - start) / (len(row) - 1)
+        high = sum(down - up for up, down in row[:-1]) / (len(row) - 1)
+    else:
+        high = last[1] - start
+        period = 2 * high
+    # the low part of one period is before the first pulse or after the last one
+    return Tone(start, last[1] - start + period - high, 1000 / period, high / period)
+
+
 # The registers of a port: GPIOx_PMD, _OFFD, _DOUT, _DMASK and GPx_MFP
 Port = collections.namedtuple("Port", "mode input_off output mask function")
 
@@ -279,6 +315,8 @@ class Result:
         self.pixels_outside = fields["pixels_outside"]      # beyond 480x320
         self.buzzer_start = fields["buzzer_start"]  # level of PA12 before the first edge
         self.buzzer_edges = np.array(fields["buzzer_edges"]) / 1000     # ms
+        self.buzzer_on = self.buzzer_start == (len(self.buzzer_edges) % 2 == 0)     # at the end
+        self.tones = tones_in(self.buzzer_edges.tolist())   # what these edges sound like
         self.packets = fields["packets"]
         self.naks = fields["naks"]
         self.uart_overruns = fields["uart_overruns"]

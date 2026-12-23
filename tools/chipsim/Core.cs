@@ -96,6 +96,12 @@ class CoreUnit : Unit
         if (reload != 0)
             Chip.Start(tick, due + reload + 1);
         tickFlag = true;
+        ForceTick();
+    }
+
+    /* The interrupt as it comes when the counter reaches zero. */
+    public void ForceTick()
+    {
         if (tickInterrupt) {
             tickPending = true;
             Chip.Cpu.CheckInterrupts = true;
