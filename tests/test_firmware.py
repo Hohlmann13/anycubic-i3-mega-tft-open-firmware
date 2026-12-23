@@ -194,7 +194,8 @@ class PictureTest(FirmwareTest):
     # Limits for the panel bus in CPU cycles of 20.8 ns. The controller of the
     # panel is unknown, so no data sheet allows less. They have to hold without
     # any wait states, which is faster than the chip can be.
-    LIMITS = {"low": 3, "high": 2, "period": 5, "setup": 3}
+    LIMITS = {"low": 3, "high": 2, "period": 5, "setup": 3, "hold": 3,
+              "select_setup": 3, "select_hold": 3}
     # These loops do not reach the limit on their own: WR is low, and the data
     # lines are stable before it rises, for two cycles. Only the wait state of
     # the GPIO makes it three on the chip (tools/chipsim/README.md, "Timing").

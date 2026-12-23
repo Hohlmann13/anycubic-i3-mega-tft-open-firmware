@@ -64,7 +64,9 @@ wait, in cycles, and `ports` tells how the pins are set up at the end.
 
 For the panel bus the result has the shortest times in CPU cycles (48 MHz, so
 20.8 ns each), for commands and pixels separately and for each request: WR
-low, WR high, WR period, data lines stable before and after the rising edge.
+low, WR high, WR period, data lines stable before the rising edge (`setup`) and
+after it (`hold`), RS and CS stable before the falling edge (`select_setup`) and
+after the rising one (`select_hold`).
 
 ## Timing
 

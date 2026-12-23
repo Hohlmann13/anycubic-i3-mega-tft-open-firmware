@@ -145,6 +145,28 @@ class StrictnessTest(unittest.TestCase):
         code = [0xB672] + nops + [0xB662] + nops + [0xB672, 0xB662]     # cpsid, cpsie
         self.assertEqual(run(code + STOP).blocked, 11)
 
+    def test_times_on_the_panel_bus(self):
+        ports = [0x50004008, 0x50004048, 0x50004088]                    # what they drive
+        code = sum((write(port - 8, 0x55555555) for port in ports), [])     # all are outputs
+        for register, value in enumerate([0, 0xFFFF, 0x7FFF, 0x40, *ports]):
+            code += [0x4800 | register << 8, 0xE001] + halves(value)    # ldr; b over the word
+        low, high, wr_low, rs_high, data, wr, select = range(7)
+
+        def store(port, value, cycles):     # and so long until the next one
+            return [0x6000 | port << 3 | value] + [0xBF00] * (cycles - 2)
+
+        code += store(select, low, 3) + store(data, low, 5)
+        code += store(wr, wr_low, 4) + store(wr, high, 6)               # a command
+        code += store(select, rs_high, 5) + store(data, high, 9)
+        code += store(wr, wr_low, 3) + store(wr, high, 7) + store(select, high, 2)  # and its data
+        result = run(code + STOP)
+        self.assertRegex(result.error, "0xde00")
+        self.assertEqual(result.violations, [])
+        times = result.start_commands
+        self.assertEqual((times.low, times.high, times.period), (3, 20, 23))
+        self.assertEqual((times.setup, times.hold), (9, 11))
+        self.assertEqual((times.select_setup, times.select_hold), (8, 6))
+
 
 class UnitTest(unittest.TestCase):
     """What the firmware does not need today and the next one may rely on."""
